@@ -12,6 +12,8 @@
 // 1. TIMING & PIN DEFINITIONS (Seeed XIAO nRF52840)
 // ============================================================================
 #define SAMPLE_INTERVAL_MS 60000UL // Exact 60-second cadence on 32.768 kHz LFXO
+#define CONNECTED_INTERVAL_MS 10000UL // 10-second live update cadence when connected
+#define ADV_BURST_MS          1500UL  // 1.5s beacon guarantees reliable phone discovery
 
 // Debug Jumper Pin: D3 on XIAO nRF52840 is physical pin P0.29
 #define DEBUG_PIN D3
@@ -66,7 +68,7 @@ const uint8_t PASSCODE_LEN = 6;
 #define MAX_ALLOWED_CLIENTS 2 
 #define BLE_COOLDOWN_MINS 5 
 const uint16_t ADV_WINDOW_SEC    = 20;    
-const uint32_t AUTH_TIMEOUT_MS   = 5000;  
+const uint32_t AUTH_TIMEOUT_MS   = 20000;  // 20000 for manual testing - nRF Connect ( 5000 for final app)
 
 BLEService loggerService = BLEService(0x1234);
 BLECharacteristic dataChar    = BLECharacteristic(0x5678); // 24-byte sensor payload
@@ -74,13 +76,20 @@ BLECharacteristic authChar    = BLECharacteristic(0x5679); // Write 6-char passc
 BLECharacteristic controlChar = BLECharacteristic(0x567A); // Write 1 to extend session +5 mins
 
 volatile bool isAuthenticated = false;
-volatile uint32_t sessionTimeoutMs = 600000UL; // Default 10-minute max window
+volatile uint32_t sessionTimeoutMs = 30000UL; // 30s initial window (extends +5m on command)
+volatile bool oneMinWarningSent = false;
+
+// Control Characteristic Protocol Bytes (0x567A)
+#define CTRL_CMD_EXTEND_5MIN   0x01 // App -> Logger: Extend session by 5 mins
+#define CTRL_STATUS_WARN_1MIN  0x02 // Logger -> App: 1 minute left before disconnect
+
 
 volatile bool isConnected = false;
 volatile bool snapshotDelivered = false; 
 volatile uint16_t activeConnHandle = BLE_CONN_HANDLE_INVALID;
 volatile uint32_t connectTimestampMs = 0;
 uint8_t bleSkipCycles = 0; 
+bool bleInitialized = false;
 
 volatile bool debugWoke = false;
 bool debugEnabled = false;
@@ -127,11 +136,9 @@ extern "C" void GPIOTE_IRQHandler(void) {
 }
 
 void armZeroPowerSenseWake() {
-  NRF_P0->PIN_CNF[DEBUG_PORT_PIN] =
-      (GPIO_PIN_CNF_DIR_Input << GPIO_PIN_CNF_DIR_Pos) |
-      (GPIO_PIN_CNF_INPUT_Connect << GPIO_PIN_CNF_INPUT_Pos) |
-      (GPIO_PIN_CNF_PULL_Pullup << GPIO_PIN_CNF_PULL_Pos) |
-      (GPIO_PIN_CNF_SENSE_Low << GPIO_PIN_CNF_SENSE_Pos);
+  pinMode(DEBUG_PIN, INPUT_PULLUP);
+  NRF_P0->PIN_CNF[DEBUG_PORT_PIN] &= ~GPIO_PIN_CNF_SENSE_Msk;
+  NRF_P0->PIN_CNF[DEBUG_PORT_PIN] |= (GPIO_PIN_CNF_SENSE_Low << GPIO_PIN_CNF_SENSE_Pos);
 
   NRF_GPIOTE->EVENTS_PORT = 0;
   NRF_GPIOTE->INTENSET = GPIOTE_INTENSET_PORT_Msk;
@@ -140,6 +147,7 @@ void armZeroPowerSenseWake() {
   NVIC_ClearPendingIRQ(GPIOTE_IRQn);
   NVIC_EnableIRQ(GPIOTE_IRQn);
 }
+
 
 void disarmZeroPowerSenseWake() {
   NRF_GPIOTE->INTENCLR = GPIOTE_INTENCLR_PORT_Msk;
@@ -174,17 +182,35 @@ void enterDebugMode(bool onBoot) {
 
 void exitDebugMode() {
   debugEnabled = false;
+  if (bleInitialized && Bluefruit.Advertising.isRunning()) {
+    Bluefruit.Advertising.stop();
+  }
   Serial.end();
   NRF_UART0->ENABLE = 0;
   armZeroPowerSenseWake();
 }
 
+// Requires 5 consecutive LOW readings over 50ms (10ms spacing) to confirm reed switch / link
+bool isDebugSwitchClosed(bool useTicklessSleep) {
+  for (int i = 0; i < 5; i++) {
+    if (digitalRead(DEBUG_PIN) != LOW) {
+      return false; // Immediate bailout if HIGH (no wasted delay)
+    }
+    if (i < 4) {
+      if (useTicklessSleep) {
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10)); // 0 uA CPU overhead in loop()
+      } else {
+        delay(10); // Safe before scheduler / sleep setup in setup()
+      }
+    }
+  }
+  return true;
+}
+
 void handleDebugPinState() {
   bool jumperGrounded = false;
   if (digitalRead(DEBUG_PIN) == LOW || debugWoke) {
-    // Zero-power tickless debounce (0 uA CPU overhead)
-    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(50));
-    jumperGrounded = (digitalRead(DEBUG_PIN) == LOW);
+    jumperGrounded = isDebugSwitchClosed(true);
   }
 
   if (jumperGrounded && !debugEnabled) {
@@ -193,11 +219,12 @@ void handleDebugPinState() {
   } else if (!jumperGrounded && debugEnabled) {
     exitDebugMode();
   } else if (!jumperGrounded && debugWoke) {
-    // Stray EMI glitch: clear flag and re-arm zero-power sense without taking a sample
+    // Stray EMI glitch or brief reed bounce: clear flag and re-arm zero-power sense
     debugWoke = false;
     armZeroPowerSenseWake();
   }
 }
+
 // ============================================================================
 // 5. HARDWARE POWER OPTIMIZATION
 // ============================================================================
@@ -207,7 +234,11 @@ void shutdownOnboardFlash() {
   flashTransport.end();
 }
 
-void disableAllUnusedPins() {
+void configureHardwarePins() {
+
+  // Configure Debug reed switch / jumper pin with internal pull-up
+  pinMode(DEBUG_PIN, INPUT_PULLUP);
+
   // Keep external QSPI Flash #CS HIGH so it stays locked in 0xB9 Deep Power-Down (~1 uA)
   pinMode(PIN_QSPI_CS, OUTPUT);
   digitalWrite(PIN_QSPI_CS, HIGH);
@@ -284,7 +315,8 @@ void connect_callback(uint16_t conn_handle) {
   snapshotDelivered = false;
   activeConnHandle = conn_handle;
   connectTimestampMs = millis();
-  sessionTimeoutMs = 600000UL; // Reset 10-min session budget
+  sessionTimeoutMs = 30000UL; // 30 second initial window timeout
+  if (loopTaskHandle != NULL) xTaskNotifyGive(loopTaskHandle);
 }
 
 void secured_callback(uint16_t conn_handle) {
@@ -336,13 +368,21 @@ void auth_write_cb(uint16_t conn_hdl, BLECharacteristic* chr, uint8_t* data, uin
 void control_write_cb(uint16_t conn_hdl, BLECharacteristic* chr, uint8_t* data, uint16_t len) {
   (void)conn_hdl;
   (void)chr;
-  if (isAuthenticated && len >= 1 && data[0] == 1) {
+  if (isAuthenticated && len >= 1 && data[0] == CTRL_CMD_EXTEND_5MIN) {
     sessionTimeoutMs += 300000UL; // Add 5 minutes
+    oneMinWarningSent = false;    // Re-arm the 1-minute warning for the new window
+    if (debugEnabled) {
+      Serial.println("BLE Session extended by +5 minutes.");
+    }
   }
 }
 
 
+
 void setupBLE() {
+  //Clear old bonds--------------
+  //Bluefruit.Periph.clearBonds();
+  //------------------------------
   Bluefruit.autoConnLed(false); // Keep blue LED off to save battery
   Bluefruit.configPrphBandwidth(BANDWIDTH_MAX);
   Bluefruit.begin();
@@ -357,10 +397,13 @@ void setupBLE() {
 
   // 1. Sensor Data Characteristic (24 bytes, Read + Notify, Read-Authorized)
   dataChar.setProperties(CHR_PROPS_READ | CHR_PROPS_NOTIFY);
-  dataChar.setPermission(SECMODE_OPEN, SECMODE_NO_ACCESS);
+  dataChar.setPermission(SECMODE_OPEN, SECMODE_OPEN);
+  dataChar.setMaxLen(sizeof(SensorPayload));   // <--- Allocate full 24-byte GATT buffer!
   dataChar.setFixedLen(sizeof(SensorPayload));
   dataChar.setReadAuthorizeCallback(data_read_authorize_cb);
   dataChar.begin();
+
+
 
   // 2. Passcode Auth Characteristic (6 bytes, Write-Only)
   authChar.setProperties(CHR_PROPS_WRITE);
@@ -369,19 +412,22 @@ void setupBLE() {
   authChar.setWriteCallback(auth_write_cb);
   authChar.begin();
 
-  // 3. Session Control Characteristic (1 byte, Write-Only)
-  controlChar.setProperties(CHR_PROPS_WRITE);
-  controlChar.setPermission(SECMODE_NO_ACCESS, SECMODE_OPEN);
+  // 3. Session Control Characteristic (1 byte, Write + Notify for 1-min warning)
+  controlChar.setProperties(CHR_PROPS_WRITE | CHR_PROPS_NOTIFY);
+  controlChar.setPermission(SECMODE_OPEN, SECMODE_OPEN);
   controlChar.setFixedLen(1);
   controlChar.setWriteCallback(control_write_cb);
   controlChar.begin();
 
-  // Configure Advertising Packet
+  // Configure Advertising Packet (Default 20ms interval, manual 2s stop in loop)
   Bluefruit.Advertising.addFlags(BLE_GAP_ADV_FLAGS_LE_ONLY_GENERAL_DISC_MODE);
   Bluefruit.Advertising.addTxPower();
   Bluefruit.Advertising.addService(loggerService);
   Bluefruit.ScanResponse.addName();
-  Bluefruit.Advertising.restartOnDisconnect(false); // Controlled manually in loop()
+  Bluefruit.Advertising.restartOnDisconnect(false);
+  bleInitialized = true;
+
+
 }
 
 // ============================================================================
@@ -563,11 +609,11 @@ void readSHT41TempHumid(float &tempC, float &humidRH) {
   tempC = NAN;
   humidRH = NAN;
 
-  Wire.begin();
+  NRF_TWIM0->ENABLE = (TWIM_ENABLE_ENABLE_Enabled << TWIM_ENABLE_ENABLE_Pos);
   Wire.beginTransmission(SHT41_ADDR);
   Wire.write(0xE0); // Low precision T (°C) & RH (1.6ms max)
   if (Wire.endTransmission() != 0) {
-    Wire.end();
+    NRF_TWIM0->ENABLE = 0;
     return;
   }
 
@@ -593,8 +639,9 @@ void readSHT41TempHumid(float &tempC, float &humidRH) {
       if (humidRH > 100.0f) humidRH = 100.0f;
     }
   }
-  Wire.end(); // Shut down I2C peripheral to save power during sleep
+  NRF_TWIM0->ENABLE = 0; // Shut down TWIM0 peripheral (0 uA in sleep)
 }
+
 
 void sampleAllSensors(SensorPayload &payload, uint32_t sampleTimestampMs) {
   measureNtcBurst(payload.ambTemp, payload.dbpTemp);
@@ -638,122 +685,167 @@ void clearFpuAndPowerDomains() {
 }
 
 // ============================================================================
-// 8. SETUP & DRIFT-FREE MAIN LOOP
+// 9. SETUP & DRIFT-FREE MAIN LOOP
 // ============================================================================
 void setup() {
-  // Required so GPIOTE_IRQHandler can notify this FreeRTOS loop task to wake up
   loopTaskHandle = xTaskGetCurrentTaskHandle();
 
-  pinMode(DEBUG_PIN, INPUT_PULLUP);
-  delay(2);
+  configureHardwarePins();
+  shutdownOnboardFlash();
 
-  if (digitalRead(DEBUG_PIN) == LOW) {
+  if (isDebugSwitchClosed(false)) {
     enterDebugMode(true);
   } else {
     NRF_UART0->ENABLE = 0;
     // SAFETY BOOT WINDOW: Flashes Red LED for 20 seconds on startup
-    pinMode(LED_RED, OUTPUT);
     for (int i = 0; i < 40; i++) {
       digitalWrite(LED_RED, LOW);
       delay(250);
       digitalWrite(LED_RED, HIGH);
       delay(250);
     }
+  }
+
+  //NRF_POWER->DCDCEN = 1;
+  //NRF_POWER->TASKS_LOWPWR = 1;
+  //sd_power_mode_set(NRF_POWER_MODE_LOWPWR);
+  //setupBLE();
+
+
+  Wire.begin();
+  setupBLE();
+    // Confirm setupBLE() completed and new firmware is running:
+  //digitalWrite(LED_GREEN, LOW);
+  //delay(800);
+  //digitalWrite(LED_GREEN, HIGH);
+  sd_power_dcdc_mode_set(NRF_POWER_DCDC_ENABLE);
+  sd_power_mode_set(NRF_POWER_MODE_LOWPWR);
+
+  if (!debugEnabled) {
     armZeroPowerSenseWake();
   }
 
-  NRF_POWER->DCDCEN = 1;
-  NRF_POWER->TASKS_LOWPWR = 1;
-  sd_power_mode_set(NRF_POWER_MODE_LOWPWR);
-  shutdownOnboardFlash();
-  disableAllUnusedPins();
-  setupBLE();
   nextWakeMs = millis();
 }
 
 void loop() {
+  // PROBE A: Green blink at top of loop()
+  //digitalWrite(LED_GREEN, LOW);
+  //delay(100);
+  //digitalWrite(LED_GREEN, HIGH);
   loopCounter++;
-  nextWakeMs += SAMPLE_INTERVAL_MS;
   handleDebugPinState();
 
+  uint32_t loopStartMs = millis();
+  uint32_t activeIntervalMs = isConnected ? CONNECTED_INTERVAL_MS : SAMPLE_INTERVAL_MS;
+  nextWakeMs = loopStartMs + activeIntervalMs;
+
   // 1. Sample all sensors
-  uint32_t sampleTimestampMs = millis();
   SensorPayload payload;
-  sampleAllSensors(payload, sampleTimestampMs);
+  sampleAllSensors(payload, loopStartMs);
 
   if (debugEnabled) {
-    printDebugReadings(payload, sampleTimestampMs);
+    printDebugReadings(payload, loopStartMs);
   }
 
   // Write 24-byte struct to GATT Characteristic
   dataChar.write(&payload, sizeof(payload));
 
-  // Push live notifications only in Debug Mode
-  if (isConnected && debugEnabled) {
-    BLEConnection *conn = Bluefruit.Connection(activeConnHandle);
-    if (conn && conn->secured() && dataChar.notifyEnabled(activeConnHandle)) {
-      dataChar.notify(&payload, sizeof(payload));
-      Serial.println("BLE Notification pushed to phone.");
+  // 2. Push live notifications when connected (Authenticated Field User OR Debug Mode)
+  if (isConnected) {
+    if (isAuthenticated || debugEnabled) {
+      if (dataChar.notifyEnabled(activeConnHandle)) {
+        dataChar.notify(&payload, sizeof(payload));
+        if (debugEnabled) {
+          Serial.println("BLE Notification pushed to phone.");
+        }
+      }
     }
   }
 
-  // 2. Transmit brief 300ms beacon (unless in Layer C post-connection cooldown)
+  // PROBE B: Red blink right before Step 3 (also check if debugEnabled became true!)
+  //if (!debugEnabled) {
+  //  digitalWrite(LED_RED, LOW);
+  //  delay(100);
+  //  digitalWrite(LED_RED, HIGH);
+  //}
+
+  // 3. Transmit 2.0s beacon in Field Mode, or stay discoverable in Debug Mode
   if (!isConnected) {
-    if (bleSkipCycles > 0 && !debugEnabled) {
+    if (debugEnabled) {
+      if (!Bluefruit.Advertising.isRunning()) {
+        Bluefruit.Advertising.start(0);
+      }
+    } else if (bleSkipCycles > 0) {
       bleSkipCycles--; // Silent logging cycle
     } else {
-      Bluefruit.Advertising.start(0);
+      digitalWrite(LED_GREEN, LOW); // Prove we entered the Field Advertising branch!
+      clearFpuAndPowerDomains();
+      bool advOk = Bluefruit.Advertising.start(0);
       uint32_t advStart = millis();
-      while (!isConnected && (millis() - advStart < 300)) {
-        delay(5);
-      }
-      Bluefruit.Advertising.stop();
-    }
-  }
-
-  // 3. Layer A & C Connection Handling
-  if (isConnected) {
-    if (!debugEnabled) {
-      while (isConnected) {
-        uint32_t elapsed = millis() - connectTimestampMs;
-        if (snapshotDelivered || elapsed > 5000) {
-          if (snapshotDelivered) delay(150);
-          Bluefruit.disconnect(activeConnHandle);
-          uint32_t discStart = millis();
-          while (isConnected && (millis() - discStart < 1000)) {
-            delay(10);
-          }
-          break;
-        }
+      while (!isConnected && ((int32_t)(millis() - advStart) < 2000)) {
         delay(20);
       }
-      bleSkipCycles = BLE_COOLDOWN_MINS;
-    } else {
-      BLEConnection *conn = Bluefruit.Connection(activeConnHandle);
-      if (conn && !conn->secured() && (millis() - connectTimestampMs > 10000)) {
+      if (!isConnected) {
+        Bluefruit.Advertising.stop();
+      } else {
+        nextWakeMs = millis() + CONNECTED_INTERVAL_MS;
+      }
+      digitalWrite(LED_GREEN, HIGH);
+    }
+
+    
+  }
+
+
+
+
+  // 4. Active BLE Session Management (5s Auth, 30s Default, +5m Extend & 1-Min Warning)
+  if (isConnected) {
+    uint32_t elapsed = millis() - connectTimestampMs;
+
+    if (!isAuthenticated && !debugEnabled) {
+      // Kick unauthenticated connections after 5s
+      if (elapsed > AUTH_TIMEOUT_MS) {
         Bluefruit.disconnect(activeConnHandle);
+        bleSkipCycles = BLE_COOLDOWN_MINS;
+      }
+    } else if (!debugEnabled) {
+      // Send 1-min warning if session was extended (> 60s) and <= 60s remain
+      if (!oneMinWarningSent && sessionTimeoutMs > 60000UL && elapsed >= (sessionTimeoutMs - 60000UL)) {
+        uint8_t warnByte = CTRL_STATUS_WARN_1MIN;
+        if (controlChar.notifyEnabled(activeConnHandle)) {
+          controlChar.notify(&warnByte, sizeof(warnByte));
+        }
+        oneMinWarningSent = true;
+      }
+
+      // Disconnect when session timeout expires (30s default, or 5m+ if extended)
+      if (elapsed >= sessionTimeoutMs) {
+        Bluefruit.disconnect(activeConnHandle);
+        bleSkipCycles = BLE_COOLDOWN_MINS;
       }
     }
   }
 
-  // 4. Fire indicator LED flash ONLY in Debug Mode
+
+  // 5. Fire indicator LED flash ONLY in Debug Mode
   if (debugEnabled) {
     digitalWrite(LED_RED, LOW);
     delay(20);
     digitalWrite(LED_RED, HIGH);
   }
 
-  // 5. Drift-Free System ON Low-Power Sleep until nextWakeMs
+  // 6. Low-Power Tickless Sleep (10s when connected, 60s when disconnected)
   clearFpuAndPowerDomains();
+  ulTaskNotifyTake(pdTRUE, 0); // Clear any stale wake notification before sleeping
   int32_t sleepDuration = (int32_t)(nextWakeMs - millis());
   if (sleepDuration > 0) {
     ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS((uint32_t)sleepDuration));
-  } else {
-    while ((int32_t)(nextWakeMs - millis()) <= 0) {
-      nextWakeMs += SAMPLE_INTERVAL_MS;
-    }
   }
+
 }
+
 
 
 // End of code v.1.0 revision 15:46hrs Sunday 29th Nov 2026
