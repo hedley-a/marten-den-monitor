@@ -1,11 +1,12 @@
-#include <Adafruit_LittleFS.h>
-#include <Adafruit_SPIFlash.h>
-#include <Adafruit_TinyUSB.h>
 #include <Arduino.h>
-#include <InternalFileSystem.h>
+#include <Adafruit_SPIFlash.h>
 #include <bluefruit.h>
+#include <Wire.h>
+#include <InternalFileSystem.h>
+#include <Adafruit_LittleFS.h>
 
-// v.0.2 revision 09:50 hrs Saturday 28th Nov 2026
+// v.1.0 revision 11:50 hrs Sunday 29th Nov 2026
+
 
 // ============================================================================
 // 1. TIMING & PIN DEFINITIONS (Seeed XIAO nRF52840)
@@ -15,6 +16,12 @@
 // Debug Jumper Pin: D3 on XIAO nRF52840 is physical pin P0.29
 #define DEBUG_PIN D3
 #define DEBUG_PORT_PIN 29 // P0.29
+
+// Onboard Hardware Profiles
+Adafruit_FlashTransport_QSPI flashTransport;
+
+// SHT41 I2C Definitions
+#define SHT41_ADDR 0x44  // Default I2C address for SHT41
 
 // Dual NTC Thermistor & Half-Bias Reference Pins
 const int PIN_EXCITATION = D9; // Switched 3V3 bias rail for NTC dividers
@@ -54,58 +61,50 @@ const int TABLE_SIZE = sizeof(R_TABLE) / sizeof(*R_TABLE);
 // ============================================================================
 // 3. OBJECTS, BLE & DERIVATIVE BUFFERS
 // ============================================================================
-#define PASSKEY "123456" // Must be exactly 6 ASCII digits
-#define MAX_ALLOWED_CLIENTS                                                    \
-  2 // Lock out new pairings once your phones are bonded
-
-Adafruit_FlashTransport_QSPI flashTransport;
+const char PASSCODE[] = "123456";
+const uint8_t PASSCODE_LEN = 6;
+#define MAX_ALLOWED_CLIENTS 2 
+#define BLE_COOLDOWN_MINS 5 
+const uint16_t ADV_WINDOW_SEC    = 20;    
+const uint32_t AUTH_TIMEOUT_MS   = 5000;  
 
 BLEService loggerService = BLEService(0x1234);
-BLECharacteristic dataChar = BLECharacteristic(0x5678);
+BLECharacteristic dataChar    = BLECharacteristic(0x5678); // 24-byte sensor payload
+BLECharacteristic authChar    = BLECharacteristic(0x5679); // Write 6-char passcode here
+BLECharacteristic controlChar = BLECharacteristic(0x567A); // Write 1 to extend session +5 mins
+
+volatile bool isAuthenticated = false;
+volatile uint32_t sessionTimeoutMs = 600000UL; // Default 10-minute max window
 
 volatile bool isConnected = false;
+volatile bool snapshotDelivered = false; 
 volatile uint16_t activeConnHandle = BLE_CONN_HANDLE_INVALID;
 volatile uint32_t connectTimestampMs = 0;
+uint8_t bleSkipCycles = 0; 
 
 volatile bool debugWoke = false;
 bool debugEnabled = false;
 TaskHandle_t loopTaskHandle = NULL;
 uint32_t nextWakeMs = 0;
+uint32_t loopCounter = 0; // Added missing counter
 
-// Joyce Study Central-Difference Buffers (DBP probe, 1-min cadence -> R_dev
-// only)
-float tHist[3] = {0.0f, 0.0f, 0.0f};   // Timestamps in minutes
-float dbpHist[3] = {0.0f, 0.0f, 0.0f}; // Burst-averaged DBP °C
+// Joyce Study Central-Difference Buffers
+float tHist[3] = {0.0f, 0.0f, 0.0f};   
+float dbpHist[3] = {0.0f, 0.0f, 0.0f}; 
 uint8_t dbpCount = 0;
-float latestR_dev = 0.0f; // Most recent R_i (°C/min)
+float latestR_dev = 0.0f; 
 bool rDevValid = false;
 
-// 16-byte naturally aligned BLE payload (4 floats x 4 bytes = 16 bytes)
+// 24-byte naturally aligned BLE payload (6 floats x 4 bytes = 24 bytes)
 struct SensorPayload {
   float ambTemp;        // D0 Ambient NTC (°C)
   float dbpTemp;        // D1 DBP NTC (°C)
-  float rDev;           // First derivative dT/dt (°C/min), NaN until 3 samples
+  float rDev;           // First derivative dT/dt (°C/min)
   float batteryVoltage; // VBAT (V)
+  float sht41Temp;      // SHT41 Temp (°C, 0.1 res)
+  float sht41Humid;     // SHT41 Humidity (%RH, 0.1 res)
 };
 
-// Function Prototypes
-void shutdownOnboardFlash();
-void setupBLE();
-void disableAllUnusedPins();
-float lookupTempFloat(uint32_t resistance);
-uint32_t readBurstAdc(int pin);
-void measureNtcBurst(float &ambTempC, float &dbpTempC);
-void resetDerivatives();
-void updateDbpDerivative(float tempBurstAvgC, uint32_t sampleMs);
-float readBatteryVoltage();
-void armZeroPowerSenseWake();
-void disarmZeroPowerSenseWake();
-void enterDebugMode(bool onBoot);
-void exitDebugMode();
-void connect_callback(uint16_t conn_handle);
-void secured_callback(uint16_t conn_handle);
-void disconnect_callback(uint16_t conn_handle, uint8_t reason);
-uint8_t getBondedClientCount();
 
 // ============================================================================
 // 4. ZERO-POWER GPIO SENSE (PORT EVENT) INTERRUPT HANDLER
@@ -147,15 +146,17 @@ void disarmZeroPowerSenseWake() {
   NRF_P0->PIN_CNF[DEBUG_PORT_PIN] &= ~GPIO_PIN_CNF_SENSE_Msk;
   NRF_GPIOTE->EVENTS_PORT = 0;
 }
-
+// Debug - enable serial port and print meausurment data - allows reflashing
 void enterDebugMode(bool onBoot) {
   disarmZeroPowerSenseWake();
   debugEnabled = true;
   debugWoke = false;
-  ulTaskNotifyTake(pdTRUE, 0); // Clear any pending task notification
+  bleSkipCycles = 0;
+  ulTaskNotifyTake(pdTRUE, 0);
 
   NRF_UART0->ENABLE = UART_ENABLE_ENABLE_Enabled;
   Serial.begin(115200);
+  delay(1500); // Allow USB CDC to enumerate
 
   pinMode(LED_GREEN, OUTPUT);
   for (int i = 0; i < 6; i++) {
@@ -164,12 +165,10 @@ void enterDebugMode(bool onBoot) {
     digitalWrite(LED_GREEN, HIGH);
     delay(150);
   }
-
   if (onBoot) {
     Serial.println("DEBUG MODE ACTIVE (Boot): USB Serial enabled.");
   } else {
-    Serial.println(
-        "DEBUG MODE ACTIVE (PORT SENSE Instant Wake): USB Serial enabled.");
+    Serial.println("DEBUG MODE ACTIVE (PORT SENSE Instant Wake): USB Serial enabled.");
   }
 }
 
@@ -180,6 +179,25 @@ void exitDebugMode() {
   armZeroPowerSenseWake();
 }
 
+void handleDebugPinState() {
+  bool jumperGrounded = false;
+  if (digitalRead(DEBUG_PIN) == LOW || debugWoke) {
+    // Zero-power tickless debounce (0 uA CPU overhead)
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(50));
+    jumperGrounded = (digitalRead(DEBUG_PIN) == LOW);
+  }
+
+  if (jumperGrounded && !debugEnabled) {
+    enterDebugMode(false);
+    nextWakeMs = millis() + SAMPLE_INTERVAL_MS;
+  } else if (!jumperGrounded && debugEnabled) {
+    exitDebugMode();
+  } else if (!jumperGrounded && debugWoke) {
+    // Stray EMI glitch: clear flag and re-arm zero-power sense without taking a sample
+    debugWoke = false;
+    armZeroPowerSenseWake();
+  }
+}
 // ============================================================================
 // 5. HARDWARE POWER OPTIMIZATION
 // ============================================================================
@@ -190,6 +208,10 @@ void shutdownOnboardFlash() {
 }
 
 void disableAllUnusedPins() {
+  // Keep external QSPI Flash #CS HIGH so it stays locked in 0xB9 Deep Power-Down (~1 uA)
+  pinMode(PIN_QSPI_CS, OUTPUT);
+  digitalWrite(PIN_QSPI_CS, HIGH);
+
   // Disable onboard battery voltage divider (P0.14: HIGH = OFF, LOW = ON)
   pinMode(VBAT_ENABLE, OUTPUT);
   digitalWrite(VBAT_ENABLE, HIGH);
@@ -222,96 +244,154 @@ void disableAllUnusedPins() {
 }
 
 // ============================================================================
-// 6. BLE SETUP - PASSKEY & BOND ALLOWLIST ENABLED
+// 6. BLE SETUP - PASSCODE AUTH, BOND ALLOWLIST & SESSION CONTROL
 // ============================================================================
-void setupBLE() {
-
-  if (debugEnabled) {
-    //Bluefruit.Periph.clearBonds();
-    //Serial.print("Bonds cleared. Current count: ");
-    //Serial.println(getBondedClientCount());
-  }
-
-  Bluefruit.begin();
-  Bluefruit.autoConnLed(false);
-  Bluefruit.setTxPower(0);
-  Bluefruit.setName("XIAO_Logger");
-
-  // 1. Configure Static Passkey & Bonding
-  Bluefruit.Security.setPIN(PASSKEY);
-  Bluefruit.Security.setMITM(true);
-  // Display-only capability forces the phone to show the keyboard prompt for
-  // the PIN
-  Bluefruit.Security.setIOCaps(true, false, false);
-  Bluefruit.Security.setSecuredCallback(secured_callback);
-
-  Bluefruit.Periph.setConnectCallback(connect_callback);
-  Bluefruit.Periph.setDisconnectCallback(disconnect_callback);
-
-  loggerService.begin();
-
-  // 2. Require Encrypted + Authenticated (MITM) link to read or notify
-  dataChar.setProperties(CHR_PROPS_READ | CHR_PROPS_NOTIFY);
-  dataChar.setPermission(SECMODE_ENC_WITH_MITM, SECMODE_NO_ACCESS);
-  dataChar.setFixedLen(sizeof(SensorPayload)); // 16 bytes
-  dataChar.begin();
-
-  // 3. Fast 30ms advertising interval for reliable 800ms bursts
-  Bluefruit.Advertising.clearData();
-  Bluefruit.Advertising.setInterval(32, 32); // 20ms interval - power saving
-  Bluefruit.Advertising.addFlags(BLE_GAP_ADV_FLAGS_LE_ONLY_GENERAL_DISC_MODE);
-  Bluefruit.Advertising.addTxPower();
-  Bluefruit.Advertising.addName();
-}
-
-void connect_callback(uint16_t conn_handle) {
-  BLEConnection *conn = Bluefruit.Connection(conn_handle);
-
-  activeConnHandle = conn_handle;
-  connectTimestampMs = millis();
-  isConnected = true;
-
-  // Give the phone 10 seconds to either re-encrypt with an existing bond or complete PIN pairing
-  conn->requestPairing();
-}
-
-
-void secured_callback(uint16_t conn_handle) {
-  // Link is now encrypted and authenticated via passkey or existing bond!
-  (void)conn_handle;
-}
-
-void disconnect_callback(uint16_t conn_handle, uint8_t reason) {
-
-  (void)conn_handle;
-  (void)reason;
-  isConnected = false;
-  activeConnHandle = BLE_CONN_HANDLE_INVALID;
-}
 
 uint8_t getBondedClientCount() {
   uint8_t count = 0;
-  Adafruit_LittleFS_Namespace::File dir =
-      InternalFS.open(BOND_DIR_PRPH, Adafruit_LittleFS_Namespace::FILE_O_READ);
-  if (!dir || !dir.isDirectory()) {
-    return 0;
+  Adafruit_LittleFS_Namespace::File dir = InternalFS.open("/adafruit/bond_prph");
+  if (dir && dir.isDirectory()) {
+    while (Adafruit_LittleFS_Namespace::File entry = dir.openNextFile()) {
+      if (!entry.isDirectory()) count++;
+      entry.close();
+    }
+    dir.close();
+  }
+  return count;
+}
+
+
+
+bool isPeerBonded(uint16_t conn_handle) {
+  BLEConnection* conn = Bluefruit.Connection(conn_handle);
+  if (!conn) return false;
+  ble_gap_addr_t peerAddr = conn->getPeerAddr();
+  bond_keys_t bkeys;
+  return bond_load_keys(BLE_GAP_ROLE_PERIPH, &peerAddr, &bkeys);
+}
+
+void connect_callback(uint16_t conn_handle) {
+  // Enforce Allowlist in Field Mode once MAX_ALLOWED_CLIENTS are bonded
+  if (!debugEnabled && getBondedClientCount() >= MAX_ALLOWED_CLIENTS) {
+    if (!isPeerBonded(conn_handle)) {
+      Bluefruit.disconnect(conn_handle);
+      return;
+    }
   }
 
-  Adafruit_LittleFS_Namespace::File entry = dir.openNextFile();
-  while (entry) {
-    if (!entry.isDirectory()) {
-      count++;
-    }
-    entry.close();
-    entry = dir.openNextFile();
+  isConnected = true;
+  isAuthenticated = false;
+  snapshotDelivered = false;
+  activeConnHandle = conn_handle;
+  connectTimestampMs = millis();
+  sessionTimeoutMs = 600000UL; // Reset 10-min session budget
+}
+
+void secured_callback(uint16_t conn_handle) {
+  if (debugEnabled) {
+    Serial.println("BLE Link Encrypted & Bonded.");
   }
-  dir.close();
-  return count;
+}
+
+void disconnect_callback(uint16_t conn_handle, uint8_t reason) {
+  (void)conn_handle;
+  (void)reason;
+  isConnected = false;
+  isAuthenticated = false;
+  activeConnHandle = BLE_CONN_HANDLE_INVALID;
+}
+
+// Authorize data read ONLY if passcode was verified
+void data_read_authorize_cb(uint16_t conn_hdl, BLECharacteristic* chr, ble_gatts_evt_read_t* req) {
+  (void)chr;
+  (void)req;
+  if (isAuthenticated || debugEnabled) {
+    snapshotDelivered = true;
+    ble_gatts_rw_authorize_reply_params_t reply = { .type = BLE_GATTS_AUTHORIZE_TYPE_READ };
+    reply.params.read.gatt_status = BLE_GATT_STATUS_SUCCESS;
+    sd_ble_gatts_rw_authorize_reply(conn_hdl, &reply);
+  } else {
+    ble_gatts_rw_authorize_reply_params_t reply = { .type = BLE_GATTS_AUTHORIZE_TYPE_READ };
+    reply.params.read.gatt_status = BLE_GATT_STATUS_ATTERR_READ_NOT_PERMITTED;
+    sd_ble_gatts_rw_authorize_reply(conn_hdl, &reply);
+  }
+}
+
+// Verify 6-character passcode written by phone app
+void auth_write_cb(uint16_t conn_hdl, BLECharacteristic* chr, uint8_t* data, uint16_t len) {
+  (void)chr;
+  if (len == PASSCODE_LEN && memcmp(data, PASSCODE, PASSCODE_LEN) == 0) {
+    isAuthenticated = true;
+    // Automatically bond phone during Debug/Admin mode so it enters the allowlist
+    if (debugEnabled) {
+      BLEConnection* conn = Bluefruit.Connection(conn_hdl);
+      if (conn) conn->requestPairing();
+    }
+  } else {
+    Bluefruit.disconnect(conn_hdl); // Immediate kick on wrong passcode
+  }
+}
+
+// Extend session by 5 minutes when user taps prompt in phone app
+void control_write_cb(uint16_t conn_hdl, BLECharacteristic* chr, uint8_t* data, uint16_t len) {
+  (void)conn_hdl;
+  (void)chr;
+  if (isAuthenticated && len >= 1 && data[0] == 1) {
+    sessionTimeoutMs += 300000UL; // Add 5 minutes
+  }
+}
+
+
+void setupBLE() {
+  Bluefruit.autoConnLed(false); // Keep blue LED off to save battery
+  Bluefruit.configPrphBandwidth(BANDWIDTH_MAX);
+  Bluefruit.begin();
+  Bluefruit.setTxPower(0); // 0 dBm balances range and battery life
+  Bluefruit.setName("Logger-001"); // Friendly name (can be made configurable via flash)
+
+  Bluefruit.Periph.setConnectCallback(connect_callback);
+  Bluefruit.Periph.setDisconnectCallback(disconnect_callback);
+  Bluefruit.Security.setSecuredCallback(secured_callback);
+
+  loggerService.begin();
+
+  // 1. Sensor Data Characteristic (24 bytes, Read + Notify, Read-Authorized)
+  dataChar.setProperties(CHR_PROPS_READ | CHR_PROPS_NOTIFY);
+  dataChar.setPermission(SECMODE_OPEN, SECMODE_NO_ACCESS);
+  dataChar.setFixedLen(sizeof(SensorPayload));
+  dataChar.setReadAuthorizeCallback(data_read_authorize_cb);
+  dataChar.begin();
+
+  // 2. Passcode Auth Characteristic (6 bytes, Write-Only)
+  authChar.setProperties(CHR_PROPS_WRITE);
+  authChar.setPermission(SECMODE_NO_ACCESS, SECMODE_OPEN);
+  authChar.setFixedLen(PASSCODE_LEN);
+  authChar.setWriteCallback(auth_write_cb);
+  authChar.begin();
+
+  // 3. Session Control Characteristic (1 byte, Write-Only)
+  controlChar.setProperties(CHR_PROPS_WRITE);
+  controlChar.setPermission(SECMODE_NO_ACCESS, SECMODE_OPEN);
+  controlChar.setFixedLen(1);
+  controlChar.setWriteCallback(control_write_cb);
+  controlChar.begin();
+
+  // Configure Advertising Packet
+  Bluefruit.Advertising.addFlags(BLE_GAP_ADV_FLAGS_LE_ONLY_GENERAL_DISC_MODE);
+  Bluefruit.Advertising.addTxPower();
+  Bluefruit.Advertising.addService(loggerService);
+  Bluefruit.ScanResponse.addName();
+  Bluefruit.Advertising.restartOnDisconnect(false); // Controlled manually in loop()
 }
 
 // ============================================================================
 // 7. BURST NTC THERMISTOR FILTERING, R-DERIVATIVE & VBAT SENSING
 // ============================================================================
+// This section is PROBABLY OK  - altough format is a bit long and unreadable.
+// It implements a burst sampling of the dual NTC thermistors, calculates the first derivative of the DBP temperature, 
+//and reads the battery voltage. 
+// The code uses a lookup table for temperature conversion and handles the analog readings with appropriate delays and 
+//averaging to ensure accurate measurements.
 float lookupTempFloat(uint32_t resistance) {
   if (resistance < 500 || resistance > 100000)
     return -99.99f;
@@ -337,8 +417,8 @@ float lookupTempFloat(uint32_t resistance) {
   float t1 = (float)(high - TEMP_OFFSET);
   return t1 + ((r1 - (float)resistance) / (r1 - r2));
 }
-// 18-sample trimmed burst: includes 1 throwaway read after channel switch for
-// 18k impedance
+// 18-sample trimmed burst: 500us spacing cuts excitation on-time by 75% (~1 uA
+// saved)
 uint32_t readBurstAdc(int pin) {
   (void)analogRead(pin); // Dummy read to clear SAADC sample-and-hold capacitor
   delayMicroseconds(200);
@@ -352,24 +432,19 @@ uint32_t readBurstAdc(int pin) {
     if (val > maxVal)
       maxVal = val;
     sum += val;
-    delay(2);
+    delayMicroseconds(500);
   }
   return (sum - minVal - maxVal) >> 4;
 }
 void measureNtcBurst(float &ambTempC, float &dbpTempC) {
-  // Keep AR_INTERNAL_3_0 (3.6V range) permanently so we NEVER switch ADC
-  // references
   analogReference(AR_INTERNAL_3_0);
   analogReadResolution(12);
-  // Power on excitation rail (D9) briefly for measurement
   digitalWrite(PIN_EXCITATION, HIGH);
-  delay(3); // Allow RC filter/capacitance on 18k divider lines to fully settle
+  delay(3); // Settles 18k + 10nF (>21 tau)
   uint32_t vMid = readBurstAdc(PIN_HALF_BIAS);
   uint32_t vAmb = readBurstAdc(PIN_AMB);
   uint32_t vDbp = readBurstAdc(PIN_DBP);
-  // Immediately shut off excitation rail (0 uA leak during sleep)
   digitalWrite(PIN_EXCITATION, LOW);
-  // Derive exact excitation rail ADC count from the 18k/18k midpoint divider
   uint32_t vExcitation = 2 * vMid;
   uint32_t rAmb = (vExcitation > vAmb && vAmb > 10)
                       ? (R_BIAS * vAmb) / (vExcitation - vAmb)
@@ -405,13 +480,12 @@ void updateDbpDerivative(float tempBurstAvgC, uint32_t sampleMs) {
     return;
   }
   float tNowMin = sampleMs / 60000.0f;
-  // Fill initial 3-point temperature window: [0]=T_{i-1}, [1]=T_i, [2]=T_{i+1}
   if (dbpCount < 3) {
     tHist[dbpCount] = tNowMin;
     dbpHist[dbpCount] = tempBurstAvgC;
     dbpCount++;
     if (dbpCount < 3)
-      return; // First R ready after 3 samples (2 minutes)
+      return;
   } else {
     tHist[0] = tHist[1];
     tHist[1] = tHist[2];
@@ -420,8 +494,6 @@ void updateDbpDerivative(float tempBurstAvgC, uint32_t sampleMs) {
     dbpHist[1] = dbpHist[2];
     dbpHist[2] = tempBurstAvgC;
   }
-  // Central-Difference First Derivative: R_i = (T_{i+1} - T_{i-1}) / (t_{i+1} -
-  // t_{i-1})
   float dtTemp = tHist[2] - tHist[0];
   if (dtTemp <= 0.05f)
     return;
@@ -429,36 +501,152 @@ void updateDbpDerivative(float tempBurstAvgC, uint32_t sampleMs) {
   rDevValid = true;
 }
 float readBatteryVoltage() {
-  // 1. Enable the voltage divider MOSFET (P0.14 LOW = ON)
   digitalWrite(VBAT_ENABLE, LOW);
-  delay(5); // Let filter capacitor & high-impedance 1M/510k divider settle
-  // 2. Keep AR_INTERNAL_3_0 (3.6V range) consistent across all ADC reads
+  delay(5);
   analogReference(AR_INTERNAL_3_0);
   analogReadResolution(12);
-  // Throwaway dummy read to clear SAADC sample-and-hold capacitor
   (void)analogRead(PIN_VBAT);
   delayMicroseconds(200);
-  // Take 4 samples and average
   uint32_t adcSum = 0;
   for (int i = 0; i < 4; i++) {
     adcSum += analogRead(PIN_VBAT);
-    delay(1);
+    delayMicroseconds(500);
   }
   float avgAdc = adcSum / 4.0f;
-  // 3. Immediately turn OFF voltage divider (P0.14 HIGH = OFF, 0 uA leak)
   digitalWrite(VBAT_ENABLE, HIGH);
-  // XIAO nRF52840 divider ratio is 1M / (1M + 510k) -> multiplier = 1510 / 510
-  // = 2.9608
   return (avgAdc / 4096.0f) * 3.6f * (1510.0f / 510.0f);
 }
+
+
+// Function Prototypes
+void readSHT41TempHumid(float &tempC, float &humidRH);
+void shutdownOnboardFlash();
+void setupBLE();
+float lookupTempFloat(uint32_t resistance);
+uint32_t readBurstAdc(int pin);
+void measureNtcBurst(float &ambTempC, float &dbpTempC);
+void resetDerivatives();
+void updateDbpDerivative(float tempBurstAvgC, uint32_t sampleMs);
+float readBatteryVoltage();
+void armZeroPowerSenseWake();
+void disarmZeroPowerSenseWake();
+void enterDebugMode(bool onBoot);
+void exitDebugMode();
+void connect_callback(uint16_t conn_handle);
+void secured_callback(uint16_t conn_handle);
+void disconnect_callback(uint16_t conn_handle, uint8_t reason);
+void data_read_authorize_cb(uint16_t conn_hdl, BLECharacteristic *chr, ble_gatts_evt_read_t *req);
+uint8_t getBondedClientCount();
+void clearFpuAndPowerDomains();
+void handleDebugPinState();
+void printDebugReadings(const SensorPayload &payload, uint32_t sampleTimestampMs);
+void sampleAllSensors(SensorPayload &payload, uint32_t sampleTimestampMs);
+void setup();
+
+// ============================================================================
+// 8. SENSOR SAMPLING & DEBUG PRINTING
+// ============================================================================
+
+// Helper for Sensirion CRC-8 check (Polynomial 0x31, Init 0xFF)
+uint8_t sht41Crc8(const uint8_t *data, size_t len) {
+  uint8_t crc = 0xFF;
+  for (size_t i = 0; i < len; i++) {
+    crc ^= data[i];
+    for (uint8_t b = 0; b < 8; b++) {
+      crc = (crc & 0x80) ? (crc << 1) ^ 0x31 : (crc << 1);
+    }
+  }
+  return crc;
+}
+
+void readSHT41TempHumid(float &tempC, float &humidRH) {
+  tempC = NAN;
+  humidRH = NAN;
+
+  Wire.begin();
+  Wire.beginTransmission(SHT41_ADDR);
+  Wire.write(0xE0); // Low precision T (°C) & RH (1.6ms max)
+  if (Wire.endTransmission() != 0) {
+    Wire.end();
+    return;
+  }
+
+  delay(2);
+
+  if (Wire.requestFrom((uint8_t)SHT41_ADDR, (uint8_t)6) == 6) {
+    uint8_t buf[6];
+    for (int i = 0; i < 6; i++) {
+      buf[i] = Wire.read();
+    }
+
+    if (sht41Crc8(&buf[0], 2) == buf[2] && sht41Crc8(&buf[3], 2) == buf[5]) {
+      uint16_t rawTemp = ((uint16_t)buf[0] << 8) | buf[1];
+      uint16_t rawHum  = ((uint16_t)buf[3] << 8) | buf[4];
+
+      float rawTempC = -45.0f + 175.0f * ((float)rawTemp / 65535.0f);
+      float rawHumRH = -6.0f + 125.0f * ((float)rawHum / 65535.0f);
+
+      tempC   = roundf(rawTempC * 10.0f) / 10.0f;
+      humidRH = roundf(rawHumRH * 10.0f) / 10.0f;
+
+      if (humidRH < 0.0f) humidRH = 0.0f;
+      if (humidRH > 100.0f) humidRH = 100.0f;
+    }
+  }
+  Wire.end(); // Shut down I2C peripheral to save power during sleep
+}
+
+void sampleAllSensors(SensorPayload &payload, uint32_t sampleTimestampMs) {
+  measureNtcBurst(payload.ambTemp, payload.dbpTemp);
+  updateDbpDerivative(payload.dbpTemp, sampleTimestampMs);
+  payload.rDev = rDevValid ? latestR_dev : NAN;
+  payload.batteryVoltage = readBatteryVoltage();
+  readSHT41TempHumid(payload.sht41Temp, payload.sht41Humid);
+}
+
+
+void printDebugReadings(const SensorPayload &payload, uint32_t sampleTimestampMs) {
+  Serial.print("[");
+  Serial.print(sampleTimestampMs / 1000.0f, 3);
+  Serial.print("s] AMB: ");
+  Serial.print(payload.ambTemp, 2);
+  Serial.print(" C | DBP: ");
+  Serial.print(payload.dbpTemp, 2);
+  Serial.print(" C | R_dev: ");
+  if (rDevValid) {
+    Serial.print(payload.rDev, 4);
+    Serial.print(" C/min");
+  } else {
+    Serial.print("WAIT (");
+    Serial.print(dbpCount);
+    Serial.print("/3)");
+  }
+  Serial.print(" | VBAT: ");
+  Serial.print(payload.batteryVoltage, 3);
+  Serial.print(" V | SHT41: ");
+  Serial.print(payload.sht41Temp, 1);
+  Serial.print(" C, ");
+  Serial.print(payload.sht41Humid, 1);
+  Serial.println(" %RH");
+}
+
+// Prevents nRF52840 FPU exception bits from keeping the CPU awake in WFE/Tickless idle
+void clearFpuAndPowerDomains() {
+  __set_FPSCR(__get_FPSCR() & ~(0x0000009F));
+  (void)__get_FPSCR();
+  NVIC_ClearPendingIRQ(FPU_IRQn);
+}
+
 // ============================================================================
 // 8. SETUP & DRIFT-FREE MAIN LOOP
 // ============================================================================
 void setup() {
+  // Required so GPIOTE_IRQHandler can notify this FreeRTOS loop task to wake up
   loopTaskHandle = xTaskGetCurrentTaskHandle();
-  // Configure D3 (P0.29) with internal pull-up
+
   pinMode(DEBUG_PIN, INPUT_PULLUP);
   delay(2);
+
   if (digitalRead(DEBUG_PIN) == LOW) {
     enterDebugMode(true);
   } else {
@@ -473,61 +661,34 @@ void setup() {
     }
     armZeroPowerSenseWake();
   }
-  // Optimize Power Rails & Peripherals (32.768 kHz LFXO remains active in Low
-  // Power)
+
   NRF_POWER->DCDCEN = 1;
   NRF_POWER->TASKS_LOWPWR = 1;
   sd_power_mode_set(NRF_POWER_MODE_LOWPWR);
   shutdownOnboardFlash();
   disableAllUnusedPins();
   setupBLE();
-  // Anchor the drift-free 60-second schedule right before entering loop()
   nextWakeMs = millis();
 }
+
 void loop() {
-  // Advance target wake timestamp by exactly 60,000 ms
+  loopCounter++;
   nextWakeMs += SAMPLE_INTERVAL_MS;
-  // Check if debug jumper state changed
-  bool jumperGrounded = (digitalRead(DEBUG_PIN) == LOW);
-  if ((jumperGrounded || debugWoke) && !debugEnabled) {
-    enterDebugMode(false);
-    nextWakeMs = millis() + SAMPLE_INTERVAL_MS;
-  } else if (!jumperGrounded && debugEnabled) {
-    exitDebugMode();
-  }
-  // 1. Burst-sample dual NTC probes (with D2 half-bias), calculate R_dev, and
-  // sample VBAT
+  handleDebugPinState();
+
+  // 1. Sample all sensors
   uint32_t sampleTimestampMs = millis();
   SensorPayload payload;
-  measureNtcBurst(payload.ambTemp, payload.dbpTemp);
-  updateDbpDerivative(payload.dbpTemp, sampleTimestampMs);
-  payload.rDev = rDevValid ? latestR_dev : NAN;
-  payload.batteryVoltage = readBatteryVoltage();
+  sampleAllSensors(payload, sampleTimestampMs);
+
   if (debugEnabled) {
-    Serial.print("[");
-    Serial.print(sampleTimestampMs / 1000.0f, 3);
-    Serial.print("s] AMB: ");
-    Serial.print(payload.ambTemp, 2);
-    Serial.print(" C | DBP: ");
-    Serial.print(payload.dbpTemp, 2);
-    Serial.print(" C | R_dev: ");
-    if (rDevValid) {
-      Serial.print(payload.rDev, 4);
-      Serial.print(" C/min");
-    } else {
-      Serial.print("WAIT (");
-      Serial.print(dbpCount);
-      Serial.print("/3)");
-    }
-    Serial.print(" | VBAT: ");
-    Serial.print(payload.batteryVoltage, 3);
-    Serial.println(" V");
+    printDebugReadings(payload, sampleTimestampMs);
   }
 
-  // Write 16-byte struct to GATT Characteristic
+  // Write 24-byte struct to GATT Characteristic
   dataChar.write(&payload, sizeof(payload));
 
-  // If already connected in Debug Mode, actively push notification to the phone
+  // Push live notifications only in Debug Mode
   if (isConnected && debugEnabled) {
     BLEConnection *conn = Bluefruit.Connection(activeConnHandle);
     if (conn && conn->secured() && dataChar.notifyEnabled(activeConnHandle)) {
@@ -536,36 +697,38 @@ void loop() {
     }
   }
 
-  // 2. Transmit brief 800ms connection window beacon (only if not already connected)
+  // 2. Transmit brief 300ms beacon (unless in Layer C post-connection cooldown)
   if (!isConnected) {
-    Bluefruit.Advertising.start(0);
-    uint32_t advStart = millis();
-    while (!isConnected && (millis() - advStart < 300)) {
-      delay(5);
+    if (bleSkipCycles > 0 && !debugEnabled) {
+      bleSkipCycles--; // Silent logging cycle
+    } else {
+      Bluefruit.Advertising.start(0);
+      uint32_t advStart = millis();
+      while (!isConnected && (millis() - advStart < 300)) {
+        delay(5);
+      }
+      Bluefruit.Advertising.stop();
     }
-    Bluefruit.Advertising.stop();
   }
 
-  // 3. Connection Handling: Blocking One-Shot (Field) vs. Non-Blocking Live (Debug)
+  // 3. Layer A & C Connection Handling
   if (isConnected) {
     if (!debugEnabled) {
-      // FIELD MODE: Blocking one-shot snapshot with hard 15s battery-protection cutoff
       while (isConnected) {
-        BLEConnection *conn = Bluefruit.Connection(activeConnHandle);
         uint32_t elapsed = millis() - connectTimestampMs;
-
-        if ((conn && !conn->secured() && elapsed > 10000) || (elapsed > 15000)) {
+        if (snapshotDelivered || elapsed > 5000) {
+          if (snapshotDelivered) delay(150);
           Bluefruit.disconnect(activeConnHandle);
+          uint32_t discStart = millis();
+          while (isConnected && (millis() - discStart < 1000)) {
+            delay(10);
+          }
           break;
         }
-
-        digitalWrite(LED_RED, LOW);
-        delay(10);
-        digitalWrite(LED_RED, HIGH);
-        delay(90);
+        delay(20);
       }
+      bleSkipCycles = BLE_COOLDOWN_MINS;
     } else {
-      // DEBUG MODE: Do NOT block loop() — let it sleep 60s and take the next sample
       BLEConnection *conn = Bluefruit.Connection(activeConnHandle);
       if (conn && !conn->secured() && (millis() - connectTimestampMs > 10000)) {
         Bluefruit.disconnect(activeConnHandle);
@@ -573,22 +736,25 @@ void loop() {
     }
   }
 
+  // 4. Fire indicator LED flash ONLY in Debug Mode
+  if (debugEnabled) {
+    digitalWrite(LED_RED, LOW);
+    delay(20);
+    digitalWrite(LED_RED, HIGH);
+  }
 
-  // 4. Fire indicator LED flash
-  digitalWrite(LED_RED, LOW);
-  delay(20);
-  digitalWrite(LED_RED, HIGH);
   // 5. Drift-Free System ON Low-Power Sleep until nextWakeMs
-  // Sleeps in FreeRTOS tickless idle (0 uA overhead), waking immediately on D3
-  // notification
+  clearFpuAndPowerDomains();
   int32_t sleepDuration = (int32_t)(nextWakeMs - millis());
   if (sleepDuration > 0) {
     ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS((uint32_t)sleepDuration));
   } else {
-    // If a BLE session lasted >60s, fast-forward nextWakeMs to stay aligned
     while ((int32_t)(nextWakeMs - millis()) <= 0) {
       nextWakeMs += SAMPLE_INTERVAL_MS;
     }
   }
 }
-// End of code v.0.2 revision 09:50 hrs Saturday 28th Nov 2026
+
+
+// End of code v.1.0 revision 15:46hrs Sunday 29th Nov 2026
+
