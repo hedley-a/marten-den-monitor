@@ -164,6 +164,19 @@ struct DailyStats {
 
 DailyStats dailyStats = {999.0f, -999.0f, 999.0f, -999.0f, 999.0f, -999.0f};
 
+// Control Characteristic Protocol Bytes (0x567A)
+#define CTRL_CMD_EXTEND_5MIN   0x01 // App -> Logger: Extend session by 5 mins (1 byte)
+#define CTRL_STATUS_WARN_1MIN  0x02 // Logger -> App: 1 minute left before disconnect (1 byte)
+#define CTRL_CMD_SYNC_TIME     0x04 // App -> Logger: 0x04 + uint32_t local Unix epoch (5 bytes)
+
+uint32_t baseEpochSec = 0; // 0 = unsynced (uses relative 24h rollover until synced)
+uint32_t baseSyncMs   = 0;
+uint32_t lastDayIndex = 0;
+uint32_t dayStartMs   = 0;
+
+
+
+
 void setLed(LedColor colour) {
   uint8_t r = HIGH, g = HIGH, b = HIGH; // Active-low: HIGH = OFF
 
@@ -238,9 +251,9 @@ void disconnect_callback(uint16_t conn_handle, uint8_t reason);
 void data_read_authorize_cb(uint16_t conn_hdl, BLECharacteristic *chr, ble_gatts_evt_read_t *req);
 uint8_t getBondedClientCount();
 void clearFpuAndPowerDomains();
+void printDebugReadings(uint32_t timestamp);
 void handleDumpPinState();
-void printDebugReadings(uint32_t debugTimestampMs);
-void printDumpReadings(const SensorPayload &payload, uint32_t sampleTimestampMs);
+void printDumpReadings(const SensorPayload &p, uint32_t sampleTimestampMs, bool didSlowSample);
 void sampleFastSensors(SensorPayload &p, uint32_t sampleTimestampMs);
 void sampleSlowSensors(SensorPayload &p);
 void priorSensorSamplingDebug();
@@ -534,15 +547,26 @@ void auth_write_cb(uint16_t conn_hdl, BLECharacteristic* chr, uint8_t* data, uin
 void control_write_cb(uint16_t conn_hdl, BLECharacteristic* chr, uint8_t* data, uint16_t len) {
   (void)conn_hdl;
   (void)chr;
-  if (isAuthenticated && len >= 1 && data[0] == CTRL_CMD_EXTEND_5MIN) {
+  if (!isAuthenticated || len < 1) return;
+
+  if (data[0] == CTRL_CMD_EXTEND_5MIN) {
     sessionTimeoutMs += 300000UL; // Add 5 minutes
-    oneMinWarningSent = false;    // Re-arm the 1-minute warning for the new window
+    oneMinWarningSent = false;    // Re-arm 1-minute warning
     if (dumpEnabled) {
       Serial.println("BLE Session extended by +5 minutes.");
     }
+  } else if (data[0] == CTRL_CMD_SYNC_TIME && len >= 5) {
+    uint32_t syncedEpoch;
+    memcpy(&syncedEpoch, &data[1], sizeof(uint32_t)); // Little-endian uint32_t
+    baseEpochSec = syncedEpoch;
+    baseSyncMs   = millis();
+    lastDayIndex = baseEpochSec / 86400UL;
+    if (dumpEnabled) {
+      Serial.print("Wall-clock synced to epoch: ");
+      Serial.println(baseEpochSec);
+    }
   }
 }
-
 void setupBLE() {
   if (dumpEnabled) { Serial.println("BLE 1: config..."); Serial.flush(); }
 
@@ -579,7 +603,7 @@ void setupBLE() {
 
   controlChar.setProperties(CHR_PROPS_WRITE | CHR_PROPS_NOTIFY);
   controlChar.setPermission(SECMODE_OPEN, SECMODE_OPEN);
-  controlChar.setFixedLen(1);
+  controlChar.setMaxLen(20);  // Allows 1-byte commands and 5-byte time sync packet
   controlChar.setWriteCallback(control_write_cb);
   controlChar.begin();
 
@@ -806,7 +830,33 @@ void sampleFastSensors(SensorPayload &p, uint32_t sampleTimestampMs) {
   p.rDev = rDevValid ? latestR_dev : NAN;
 }
 
+
+uint32_t getCurrentEpochSec() {
+  if (baseEpochSec == 0) return 0; // Unsynced
+  return baseEpochSec + ((uint32_t)(millis() - baseSyncMs) / 1000UL);
+}
+
+void resetDailyStats() {
+  dailyStats = {999.0f, -999.0f, 999.0f, -999.0f, 999.0f, -999.0f};
+}
+
 void sampleSlowSensors(SensorPayload &p) {
+  uint32_t nowEpoch = getCurrentEpochSec();
+  if (nowEpoch > 0) {
+    // Wall-clock synced: roll over at exact midnight (00:00:00)
+    uint32_t currentDay = nowEpoch / 86400UL;
+    if (currentDay != lastDayIndex) {
+      resetDailyStats();
+      lastDayIndex = currentDay;
+    }
+  } else {
+    // Unsynced fallback: roll over every 24 hours from boot
+    if ((uint32_t)(millis() - dayStartMs) >= 86400000UL) {
+      resetDailyStats();
+      dayStartMs += 86400000UL;
+    }
+  }
+
   p.batteryVoltage = readBatteryVoltage();
   readSHT41TempHumid(p.sht41Temp, p.sht41Humid);
   updateDailyStats(p.sht41Temp, p.sht41Humid, p.batteryVoltage);
@@ -818,25 +868,6 @@ void sampleSlowSensors(SensorPayload &p) {
 // ============================================================================
 
 //1. Target,Blue,Yellow,Magenta,Cyan,White OR All Off 
-
-
-void priorSensorSamplingDebug() {
-
-#ifdef DEBUG
-  setLed(YELLOW_LED);
-#else
-  //do nothing
-#endif
-}
-
-void postSensorSamplingDebug() {
-#ifdef DEBUG
-  // do something
-#else
-  //do nothing
-#endif
-  setLed(ALL_OFF);
-}
 
 void bluetoothNotConnectedPriorDebug() {
 #ifdef DEBUG
@@ -982,30 +1013,56 @@ void printDebugReadings(uint32_t debugTimestampMs) {
 #endif
 }
 
-void printDumpReadings(const SensorPayload &payload, uint32_t sampleTimestampMs) {
+void printDumpReadings(const SensorPayload &p, uint32_t sampleTimestampMs, bool didSlowSample) {
+  uint32_t epochNow = getCurrentEpochSec();
+
+  // Line 1: Printed every loop (10s in Debug, 60s in Field)
   Serial.print("[");
   Serial.print(sampleTimestampMs / 1000.0f, 3);
-  Serial.print("s] AMB: ");
-  Serial.print(payload.ambTemp, 2);
+  Serial.print("s | Epoch:");
+  if (epochNow > 0) {
+    Serial.print(epochNow);
+  } else {
+    Serial.print("UNSYNCED");
+  }
+  Serial.print("] AMB: ");
+  Serial.print(p.ambTemp, 2);
   Serial.print(" C | DBP: ");
-  Serial.print(payload.dbpTemp, 2);
+  Serial.print(p.dbpTemp, 2);
   Serial.print(" C | R_dev: ");
   if (rDevValid) {
-    Serial.print(payload.rDev, 4);
-    Serial.print(" C/min");
+    Serial.print(p.rDev, 4);
+    Serial.println(" C/min");
   } else {
     Serial.print("WAIT (");
     Serial.print(dbpCount);
-    Serial.print("/3)");
+    Serial.println("/3)");
   }
-  Serial.print(" | VBAT: ");
-  Serial.print(payload.batteryVoltage, 3);
-  Serial.print(" V | SHT41: ");
-  Serial.print(payload.sht41Temp, 1);
-  Serial.print(" C, ");
-  Serial.print(payload.sht41Humid, 1);
-  Serial.println(" %RH");
+
+  // Line 2: Printed only when VBAT & SHT41 are sampled (every 30s Debug / 10m Field)
+  if (didSlowSample) {
+    Serial.print("   -> ENCLOSURE: ");
+    Serial.print(p.sht41Temp, 1);
+    Serial.print(" C (");
+    Serial.print(dailyStats.minTemp, 1);
+    Serial.print("..");
+    Serial.print(dailyStats.maxTemp, 1);
+    Serial.print(") | ");
+    Serial.print(p.sht41Humid, 1);
+    Serial.print(" %RH (");
+    Serial.print(dailyStats.minHumid, 1);
+    Serial.print("..");
+    Serial.print(dailyStats.maxHumid, 1);
+    Serial.print(") | VBAT: ");
+    Serial.print(p.batteryVoltage, 3);
+    Serial.print(" V (");
+    Serial.print(dailyStats.minVbat, 3);
+    Serial.print("..");
+    Serial.print(dailyStats.maxVbat, 3);
+    Serial.println(")");
+  }
 }
+
 
 // Prevents nRF52840 FPU exception bits from keeping the CPU awake in WFE/Tickless idle
 void clearFpuAndPowerDomains() {
@@ -1070,20 +1127,21 @@ void loop() {
   }
 
   uint32_t loopStartMs = millis();
-  uint32_t activeIntervalMs = isConnected ? CONNECTED_INTERVAL_MS : LOOP_INTERVAL_MS;
+  uint32_t activeIntervalMs = (isConnected || dumpEnabled) ? CONNECTED_INTERVAL_MS : LOOP_INTERVAL_MS;
   nextWakeMs = loopStartMs + activeIntervalMs;
 
   // 1. Sample NTC probes every 60s; sample VBAT & internal SHT41 every 10 mins
-  priorSensorSamplingDebug(); // DEBUG
+
+  bool didSlowSample = false;
   sampleFastSensors(payload, loopStartMs);
 
-  if (!firstSlowSampleDone || dumpEnabled || ((uint32_t)(loopStartMs - lastSlowSampleMs) >= SLOW_SENSOR_INTERVAL_MS)) {
+  if (!firstSlowSampleDone || ((uint32_t)(loopStartMs - lastSlowSampleMs) >= SLOW_SENSOR_INTERVAL_MS)) {
     sampleSlowSensors(payload);
     lastSlowSampleMs = loopStartMs;
     firstSlowSampleDone = true;
+    didSlowSample = true;
   }
-  postSensorSamplingDebug(); // DEBUG
-
+ 
   // Write 24-byte struct to GATT Characteristic
   dataChar.write(&payload, sizeof(payload));
 
@@ -1158,10 +1216,10 @@ void loop() {
     }
   }
 
-  // 5. Fire indicator LED flash & serial readout ONLY in Dump Mode
+  // Step 5 in loop():
   if (dumpEnabled) {
-    setLed(RED_LED);
-    printDumpReadings(payload, loopStartMs);
+    setLed(MAGENTA_LED);
+    printDumpReadings(payload, loopStartMs, didSlowSample);
     delay(20);
     setLed(ALL_OFF);
   }
