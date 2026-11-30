@@ -5,19 +5,35 @@
 #include <InternalFileSystem.h>
 #include <Adafruit_LittleFS.h>
 
-// v.1.0 revision 11:50 hrs Sunday 29th Nov 2026
+// v.1.0 revision 22:00 hrs Sunday 29th Nov 2026
+// fresh-start-debug To snapshot conditions around BLE advertisment problem in field mode
+// only transmits for once  - require ADV_BURST_MS 1500mS for reliable smartphone sync
+
+////////////////
+#define DEBUG
+//#define GUI_DEBUG
+//#define MQTT_DEBUG
+//#define INFLUX_DEBUG
+////////////////
 
 
 // ============================================================================
 // 1. TIMING & PIN DEFINITIONS (Seeed XIAO nRF52840)
 // ============================================================================
-#define SAMPLE_INTERVAL_MS 60000UL // Exact 60-second cadence on 32.768 kHz LFXO
-#define CONNECTED_INTERVAL_MS 10000UL // 10-second live update cadence when connected
+
+#ifdef DEBUG
+  #define SAMPLE_INTERVAL_MS 10000UL // 10-second sample interval on 32.768 kHz LFXO (debug)
+#else
+  #define SAMPLE_INTERVAL_MS 60000UL // 60-second sample interval on 32.768 kHz LFXO (field)
+#endif
+
+#define CONNECTED_INTERVAL_MS 5000UL // 5-second live update cadence when connected
 #define ADV_BURST_MS          1500UL  // 1.5s beacon guarantees reliable phone discovery
 
-// Debug Jumper Pin: D3 on XIAO nRF52840 is physical pin P0.29
-#define DEBUG_PIN D3
-#define DEBUG_PORT_PIN 29 // P0.29
+// switch  - reeed or toggle to enable manual BLE connect and dump of data
+// Jumper Pin: D3 on XIAO nRF52840 is physical pin P0.29
+#define DUMP_PIN D3
+#define DUMP_PORT_PIN 29 // P0.29
 
 // Onboard Hardware Profiles
 Adafruit_FlashTransport_QSPI flashTransport;
@@ -30,6 +46,20 @@ const int PIN_EXCITATION = D9; // Switched 3V3 bias rail for NTC dividers
 const int PIN_AMB = D0;        // A0 / D0: Ambient NTC Probe
 const int PIN_DBP = D1;        // A1 / D1: DBP NTC Probe
 const int PIN_HALF_BIAS = D2;  // A2 / D2 (P0.28): 18k/18k midpoint reference
+
+enum LedColor {
+  ALL_OFF = 0,
+  RED_LED,
+  GREEN_LED,
+  BLUE_LED,
+  YELLOW_LED,
+  MAGENTA_LED,
+  CYAN_LED,
+  WHITE_LED
+};
+
+void setLed(LedColor colour);
+
 
 // ============================================================================
 // 2. THERMISTOR LOOKUP TABLE (-18°C to +60°C, 18k Bias)
@@ -92,7 +122,7 @@ uint8_t bleSkipCycles = 0;
 bool bleInitialized = false;
 
 volatile bool debugWoke = false;
-bool debugEnabled = false;
+bool dumpEnabled = false;
 TaskHandle_t loopTaskHandle = NULL;
 uint32_t nextWakeMs = 0;
 uint32_t loopCounter = 0; // Added missing counter
@@ -114,6 +144,91 @@ struct SensorPayload {
   float sht41Humid;     // SHT41 Humidity (%RH, 0.1 res)
 };
 
+void setLed(LedColor colour) {
+  uint8_t r = HIGH, g = HIGH, b = HIGH; // Active-low: HIGH = OFF
+
+  switch (colour) {
+    case RED_LED:           r = LOW;  break;
+    case GREEN_LED:         g = LOW;  break;
+    case BLUE_LED:          b = LOW;  break;
+    case YELLOW_LED:        r = LOW;  g = LOW;  break;
+    case MAGENTA_LED:       r = LOW;  b = LOW;  break;
+    case CYAN_LED:          g = LOW;  b = LOW;  break;
+    case WHITE_LED:       r = LOW;  g = LOW;  b = LOW; break;
+    case ALL_OFF:
+    default:              break;
+  }
+
+  digitalWrite(LED_RED, r);
+  digitalWrite(LED_GREEN, g);
+  digitalWrite(LED_BLUE, b);
+}
+
+// DEBUG snapshot registers
+struct RegSnapshot {
+  uint32_t timestampMs;
+  uint8_t  snapshotId;
+  uint32_t loopCount;
+  // Power, Reset & Peripheral registers
+  uint32_t powerResetReas;
+  uint32_t powerDcdc;
+  uint32_t uart0Enable;
+  uint32_t clockHfclkStat;
+  uint32_t clockLfclkStat;
+  // Radio & SoftDevice state
+  uint32_t radioState;
+  uint8_t  sdEnabled;
+  bool     sdEvtPending;   // NVIC pending bit for SD_EVT_IRQn (SWI2_EGU2_IRQn)
+  bool     advRunning;
+  bool     advStartResult;
+  uint8_t  skipCycles;
+  // GPIO, Interrupts & FPU state
+  uint32_t p0PinCnfDump;
+  uint32_t gpioteIntenset;
+  uint32_t nvicIspr0;      // Pending interrupts IRQ 0..31
+  uint32_t fpuFpscr;
+};
+
+// DEBUG snapshot ring buffer
+#define MAX_REG_SNAPSHOTS 24
+RegSnapshot regBuffer[MAX_REG_SNAPSHOTS];
+uint8_t regBufHead = 0;
+uint8_t regBufCount = 0;
+bool lastAdvOk = false; // Capture return value of Bluefruit.Advertising.start(0)
+
+
+// Function Prototypes
+void setLed(LedColor colour);
+void readSHT41TempHumid(float &tempC, float &humidRH);
+void shutdownOnboardFlash();
+void setupBLE();
+float lookupTempFloat(uint32_t resistance);
+uint32_t readBurstAdc(int pin);
+void measureNtcBurst(float &ambTempC, float &dbpTempC);
+void resetDerivatives();
+void updateDbpDerivative(float tempBurstAvgC, uint32_t sampleMs);
+float readBatteryVoltage();
+void armZeroPowerSenseWake();
+void disarmZeroPowerSenseWake();
+void enterDumpMode(bool onBoot);
+void exitDumpMode();
+void connect_callback(uint16_t conn_handle);
+void secured_callback(uint16_t conn_handle);
+void disconnect_callback(uint16_t conn_handle, uint8_t reason);
+void data_read_authorize_cb(uint16_t conn_hdl, BLECharacteristic *chr, ble_gatts_evt_read_t *req);
+uint8_t getBondedClientCount();
+void clearFpuAndPowerDomains();
+void handleDumpPinState();
+void printDebugReadings(uint32_t debugTimestampMs);
+void printDumpReadings(const SensorPayload &payload, uint32_t sampleTimestampMs);
+void sampleAllSensors(SensorPayload &payload, uint32_t sampleTimestampMs);
+void priorSensorSamplingDebug();
+void postSensorSamplingDebug();
+void bluetoothNotConnectedPriorDebug();
+void bluetoothNotConnectedPostDebug();
+void registerSnapshot(int snapshotId, uint32_t timestamp); //used to debug register states
+void setup();
+
 
 // ============================================================================
 // 4. ZERO-POWER GPIO SENSE (PORT EVENT) INTERRUPT HANDLER
@@ -123,7 +238,7 @@ extern "C" void GPIOTE_IRQHandler(void) {
     NRF_GPIOTE->EVENTS_PORT = 0;
 
     // Disable SENSE while pin is held LOW to prevent an interrupt storm
-    NRF_P0->PIN_CNF[DEBUG_PORT_PIN] &= ~GPIO_PIN_CNF_SENSE_Msk;
+    NRF_P0->PIN_CNF[DUMP_PORT_PIN] &= ~GPIO_PIN_CNF_SENSE_Msk;
     debugWoke = true;
 
     // Immediately wake the main loop task from ulTaskNotifyTake()
@@ -136,9 +251,9 @@ extern "C" void GPIOTE_IRQHandler(void) {
 }
 
 void armZeroPowerSenseWake() {
-  pinMode(DEBUG_PIN, INPUT_PULLUP);
-  NRF_P0->PIN_CNF[DEBUG_PORT_PIN] &= ~GPIO_PIN_CNF_SENSE_Msk;
-  NRF_P0->PIN_CNF[DEBUG_PORT_PIN] |= (GPIO_PIN_CNF_SENSE_Low << GPIO_PIN_CNF_SENSE_Pos);
+  pinMode(DUMP_PIN, INPUT_PULLUP);
+  NRF_P0->PIN_CNF[DUMP_PORT_PIN] &= ~GPIO_PIN_CNF_SENSE_Msk;
+  NRF_P0->PIN_CNF[DUMP_PORT_PIN] |= (GPIO_PIN_CNF_SENSE_Low << GPIO_PIN_CNF_SENSE_Pos);
 
   NRF_GPIOTE->EVENTS_PORT = 0;
   NRF_GPIOTE->INTENSET = GPIOTE_INTENSET_PORT_Msk;
@@ -151,13 +266,13 @@ void armZeroPowerSenseWake() {
 
 void disarmZeroPowerSenseWake() {
   NRF_GPIOTE->INTENCLR = GPIOTE_INTENCLR_PORT_Msk;
-  NRF_P0->PIN_CNF[DEBUG_PORT_PIN] &= ~GPIO_PIN_CNF_SENSE_Msk;
+  NRF_P0->PIN_CNF[DUMP_PORT_PIN] &= ~GPIO_PIN_CNF_SENSE_Msk;
   NRF_GPIOTE->EVENTS_PORT = 0;
 }
 // Debug - enable serial port and print meausurment data - allows reflashing
-void enterDebugMode(bool onBoot) {
+void enterDumpMode(bool onBoot) {
   disarmZeroPowerSenseWake();
-  debugEnabled = true;
+  dumpEnabled = true;
   debugWoke = false;
   bleSkipCycles = 0;
   ulTaskNotifyTake(pdTRUE, 0);
@@ -178,10 +293,11 @@ void enterDebugMode(bool onBoot) {
   } else {
     Serial.println("DEBUG MODE ACTIVE (PORT SENSE Instant Wake): USB Serial enabled.");
   }
+  printDebugReadings(millis()); // <-- Dumps all field snapshots captured before wake
 }
 
-void exitDebugMode() {
-  debugEnabled = false;
+void exitDumpMode() {
+  dumpEnabled = false;
   if (bleInitialized && Bluefruit.Advertising.isRunning()) {
     Bluefruit.Advertising.stop();
   }
@@ -193,7 +309,7 @@ void exitDebugMode() {
 // Requires 5 consecutive LOW readings over 50ms (10ms spacing) to confirm reed switch / link
 bool isDebugSwitchClosed(bool useTicklessSleep) {
   for (int i = 0; i < 5; i++) {
-    if (digitalRead(DEBUG_PIN) != LOW) {
+    if (digitalRead(DUMP_PIN) != LOW) {
       return false; // Immediate bailout if HIGH (no wasted delay)
     }
     if (i < 4) {
@@ -207,17 +323,17 @@ bool isDebugSwitchClosed(bool useTicklessSleep) {
   return true;
 }
 
-void handleDebugPinState() {
+void handleDumpPinState() {
   bool jumperGrounded = false;
-  if (digitalRead(DEBUG_PIN) == LOW || debugWoke) {
+  if (digitalRead(DUMP_PIN) == LOW || debugWoke) {
     jumperGrounded = isDebugSwitchClosed(true);
   }
 
-  if (jumperGrounded && !debugEnabled) {
-    enterDebugMode(false);
+  if (jumperGrounded && !dumpEnabled) {
+    enterDumpMode(false);
     nextWakeMs = millis() + SAMPLE_INTERVAL_MS;
-  } else if (!jumperGrounded && debugEnabled) {
-    exitDebugMode();
+  } else if (!jumperGrounded && dumpEnabled) {
+    exitDumpMode();
   } else if (!jumperGrounded && debugWoke) {
     // Stray EMI glitch or brief reed bounce: clear flag and re-arm zero-power sense
     debugWoke = false;
@@ -237,7 +353,7 @@ void shutdownOnboardFlash() {
 void configureHardwarePins() {
 
   // Configure Debug reed switch / jumper pin with internal pull-up
-  pinMode(DEBUG_PIN, INPUT_PULLUP);
+  pinMode(DUMP_PIN, INPUT_PULLUP);
 
   // Keep external QSPI Flash #CS HIGH so it stays locked in 0xB9 Deep Power-Down (~1 uA)
   pinMode(PIN_QSPI_CS, OUTPUT);
@@ -258,11 +374,9 @@ void configureHardwarePins() {
   pinMode(PIN_HALF_BIAS, INPUT);
 
   pinMode(LED_RED, OUTPUT);
-  digitalWrite(LED_RED, HIGH);
   pinMode(LED_GREEN, OUTPUT);
-  digitalWrite(LED_GREEN, HIGH);
   pinMode(LED_BLUE, OUTPUT);
-  digitalWrite(LED_BLUE, HIGH);
+  setLed(ALL_OFF);
 
   // Clamp unused P1 edge pins to Ground (Exclude P1.14 which is D9 /
   // PIN_EXCITATION)
@@ -275,7 +389,7 @@ void configureHardwarePins() {
 }
 
 // ============================================================================
-// 6. BLE SETUP - PASSCODE AUTH, BOND ALLOWLIST & SESSION CONTROL
+// 6. BLUETOOTH SETUP AUTHENTICATION, TIMING AND SESSION CONTROL
 // ============================================================================
 
 uint8_t getBondedClientCount() {
@@ -291,8 +405,6 @@ uint8_t getBondedClientCount() {
   return count;
 }
 
-
-
 bool isPeerBonded(uint16_t conn_handle) {
   BLEConnection* conn = Bluefruit.Connection(conn_handle);
   if (!conn) return false;
@@ -303,7 +415,7 @@ bool isPeerBonded(uint16_t conn_handle) {
 
 void connect_callback(uint16_t conn_handle) {
   // Enforce Allowlist in Field Mode once MAX_ALLOWED_CLIENTS are bonded
-  if (!debugEnabled && getBondedClientCount() >= MAX_ALLOWED_CLIENTS) {
+  if (!dumpEnabled && getBondedClientCount() >= MAX_ALLOWED_CLIENTS) {
     if (!isPeerBonded(conn_handle)) {
       Bluefruit.disconnect(conn_handle);
       return;
@@ -320,7 +432,7 @@ void connect_callback(uint16_t conn_handle) {
 }
 
 void secured_callback(uint16_t conn_handle) {
-  if (debugEnabled) {
+  if (dumpEnabled) {
     Serial.println("BLE Link Encrypted & Bonded.");
   }
 }
@@ -337,7 +449,7 @@ void disconnect_callback(uint16_t conn_handle, uint8_t reason) {
 void data_read_authorize_cb(uint16_t conn_hdl, BLECharacteristic* chr, ble_gatts_evt_read_t* req) {
   (void)chr;
   (void)req;
-  if (isAuthenticated || debugEnabled) {
+  if (isAuthenticated || dumpEnabled) {
     snapshotDelivered = true;
     ble_gatts_rw_authorize_reply_params_t reply = { .type = BLE_GATTS_AUTHORIZE_TYPE_READ };
     reply.params.read.gatt_status = BLE_GATT_STATUS_SUCCESS;
@@ -355,7 +467,7 @@ void auth_write_cb(uint16_t conn_hdl, BLECharacteristic* chr, uint8_t* data, uin
   if (len == PASSCODE_LEN && memcmp(data, PASSCODE, PASSCODE_LEN) == 0) {
     isAuthenticated = true;
     // Automatically bond phone during Debug/Admin mode so it enters the allowlist
-    if (debugEnabled) {
+    if (dumpEnabled) {
       BLEConnection* conn = Bluefruit.Connection(conn_hdl);
       if (conn) conn->requestPairing();
     }
@@ -371,14 +483,13 @@ void control_write_cb(uint16_t conn_hdl, BLECharacteristic* chr, uint8_t* data, 
   if (isAuthenticated && len >= 1 && data[0] == CTRL_CMD_EXTEND_5MIN) {
     sessionTimeoutMs += 300000UL; // Add 5 minutes
     oneMinWarningSent = false;    // Re-arm the 1-minute warning for the new window
-    if (debugEnabled) {
+    if (dumpEnabled) {
       Serial.println("BLE Session extended by +5 minutes.");
     }
   }
 }
 
-
-
+// BLE Setup - Mames Characteristics etc..
 void setupBLE() {
   //Clear old bonds--------------
   //Bluefruit.Periph.clearBonds();
@@ -402,8 +513,6 @@ void setupBLE() {
   dataChar.setFixedLen(sizeof(SensorPayload));
   dataChar.setReadAuthorizeCallback(data_read_authorize_cb);
   dataChar.begin();
-
-
 
   // 2. Passcode Auth Characteristic (6 bytes, Write-Only)
   authChar.setProperties(CHR_PROPS_WRITE);
@@ -498,7 +607,7 @@ void measureNtcBurst(float &ambTempC, float &dbpTempC) {
   uint32_t rDbp = (vExcitation > vDbp && vDbp > 10)
                       ? (R_BIAS * vDbp) / (vExcitation - vDbp)
                       : 0;
-  if (debugEnabled) {
+  if (dumpEnabled) {
     Serial.print("RAW ADC -> vMid: ");
     Serial.print(vMid);
     Serial.print(" | vAmb: ");
@@ -564,33 +673,9 @@ float readBatteryVoltage() {
 }
 
 
-// Function Prototypes
-void readSHT41TempHumid(float &tempC, float &humidRH);
-void shutdownOnboardFlash();
-void setupBLE();
-float lookupTempFloat(uint32_t resistance);
-uint32_t readBurstAdc(int pin);
-void measureNtcBurst(float &ambTempC, float &dbpTempC);
-void resetDerivatives();
-void updateDbpDerivative(float tempBurstAvgC, uint32_t sampleMs);
-float readBatteryVoltage();
-void armZeroPowerSenseWake();
-void disarmZeroPowerSenseWake();
-void enterDebugMode(bool onBoot);
-void exitDebugMode();
-void connect_callback(uint16_t conn_handle);
-void secured_callback(uint16_t conn_handle);
-void disconnect_callback(uint16_t conn_handle, uint8_t reason);
-void data_read_authorize_cb(uint16_t conn_hdl, BLECharacteristic *chr, ble_gatts_evt_read_t *req);
-uint8_t getBondedClientCount();
-void clearFpuAndPowerDomains();
-void handleDebugPinState();
-void printDebugReadings(const SensorPayload &payload, uint32_t sampleTimestampMs);
-void sampleAllSensors(SensorPayload &payload, uint32_t sampleTimestampMs);
-void setup();
 
 // ============================================================================
-// 8. SENSOR SAMPLING & DEBUG PRINTING
+// 8. SENSOR SAMPLING
 // ============================================================================
 
 // Helper for Sensirion CRC-8 check (Polynomial 0x31, Init 0xFF)
@@ -644,15 +729,156 @@ void readSHT41TempHumid(float &tempC, float &humidRH) {
 
 
 void sampleAllSensors(SensorPayload &payload, uint32_t sampleTimestampMs) {
+
   measureNtcBurst(payload.ambTemp, payload.dbpTemp);
   updateDbpDerivative(payload.dbpTemp, sampleTimestampMs);
   payload.rDev = rDevValid ? latestR_dev : NAN;
   payload.batteryVoltage = readBatteryVoltage();
   readSHT41TempHumid(payload.sht41Temp, payload.sht41Humid);
+
 }
 
+// ============================================================================
+// 9. DEBUG AND PRINTING
+// ============================================================================
 
-void printDebugReadings(const SensorPayload &payload, uint32_t sampleTimestampMs) {
+//1. Target,Blue,Yellow,Magenta,Cyan,White OR All Off 
+
+
+void priorSensorSamplingDebug() {
+
+#ifdef DEBUG
+  setLed(YELLOW_LED);
+#else
+  //do nothing
+#endif
+}
+
+void postSensorSamplingDebug() {
+#ifdef DEBUG
+  // do something
+#else
+  //do nothing
+#endif
+  setLed(ALL_OFF);
+}
+
+void bluetoothNotConnectedPriorDebug() {
+#ifdef DEBUG
+  setLed(BLUE_LED);
+#else
+  //do nothing
+#endif
+}
+
+void bluetoothNotConnectedPostDebug() {
+#ifdef DEBUG
+  // do something
+#else
+  //do nothing
+#endif
+  setLed(ALL_OFF);
+}
+
+void registerSnapshot(int snapshotId, uint32_t timestamp) {
+#ifdef DEBUG
+  RegSnapshot &s = regBuffer[regBufHead];
+  s.timestampMs    = timestamp;
+  s.snapshotId     = (uint8_t)snapshotId;
+  s.loopCount      = loopCounter;
+
+  // Power, Reset & UART
+  s.powerResetReas = NRF_POWER->RESETREAS;
+  s.powerDcdc      = NRF_POWER->DCDCEN;
+  s.uart0Enable    = NRF_UART0->ENABLE;
+  s.clockHfclkStat = NRF_CLOCK->HFCLKSTAT;
+  s.clockLfclkStat = NRF_CLOCK->LFCLKSTAT;
+
+  // Radio & SoftDevice
+  s.radioState     = NRF_RADIO->STATE;
+  uint8_t sdEn     = 0;
+  sd_softdevice_is_enabled(&sdEn);
+  s.sdEnabled      = sdEn;
+  s.sdEvtPending   = (NVIC_GetPendingIRQ(SD_EVT_IRQn) != 0);
+  s.advRunning     = bleInitialized ? Bluefruit.Advertising.isRunning() : false;
+  s.advStartResult = lastAdvOk;
+  s.skipCycles     = bleSkipCycles;
+
+  // GPIO, NVIC & FPU
+  s.p0PinCnfDump   = NRF_P0->PIN_CNF[DUMP_PORT_PIN];
+  s.gpioteIntenset = NRF_GPIOTE->INTENSET;
+  s.nvicIspr0      = NVIC->ISPR[0];
+  s.fpuFpscr       = __get_FPSCR();
+
+  regBufHead = (regBufHead + 1) % MAX_REG_SNAPSHOTS;
+  if (regBufCount < MAX_REG_SNAPSHOTS) {
+    regBufCount++;
+  }
+#else
+  (void)snapshotId;
+  (void)timestamp;
+#endif
+}
+
+void printDebugReadings(uint32_t debugTimestampMs) {
+  (void)debugTimestampMs;
+#ifdef DEBUG
+  Serial.println("\n=== REGISTER SNAPSHOT DUMP ===");
+  Serial.print("Captured snapshots: ");
+  Serial.println(regBufCount);
+
+  uint8_t startIdx = (regBufCount < MAX_REG_SNAPSHOTS) ? 0 : regBufHead;
+
+  for (uint8_t i = 0; i < regBufCount; i++) {
+    uint8_t idx = (startIdx + i) % MAX_REG_SNAPSHOTS;
+    const RegSnapshot &s = regBuffer[idx];
+
+    Serial.print("[");
+    Serial.print(s.timestampMs / 1000.0f, 3);
+    Serial.print("s] ID:");
+    Serial.print(s.snapshotId);
+    Serial.print(" Loop:");
+    Serial.print(s.loopCount);
+
+    Serial.print(" | AdvRun:");
+    Serial.print(s.advRunning);
+    Serial.print(" AdvOk:");
+    Serial.print(s.advStartResult);
+    Serial.print(" Skip:");
+    Serial.print(s.skipCycles);
+
+    Serial.print(" | SD_En:");
+    Serial.print(s.sdEnabled);
+    Serial.print(" SD_EvtPend:");
+    Serial.print(s.sdEvtPending);
+    Serial.print(" RADIO:0x");
+    Serial.print(s.radioState, HEX);
+
+    Serial.print(" | RST:0x");
+    Serial.print(s.powerResetReas, HEX);
+    Serial.print(" DCDC:");
+    Serial.print(s.powerDcdc);
+    Serial.print(" UART0:0x");
+    Serial.print(s.uart0Enable, HEX);
+    Serial.print(" HFCLK:0x");
+    Serial.print(s.clockHfclkStat, HEX);
+    Serial.print(" LFCLK:0x");
+    Serial.print(s.clockLfclkStat, HEX);
+
+    Serial.print(" | PIN_CNF:0x");
+    Serial.print(s.p0PinCnfDump, HEX);
+    Serial.print(" GPIOTE:0x");
+    Serial.print(s.gpioteIntenset, HEX);
+    Serial.print(" ISPR0:0x");
+    Serial.print(s.nvicIspr0, HEX);
+    Serial.print(" FPSCR:0x");
+    Serial.println(s.fpuFpscr, HEX);
+  }
+  Serial.println("==============================\n");
+#endif
+}
+
+void printDumpReadings(const SensorPayload &payload, uint32_t sampleTimestampMs) {
   Serial.print("[");
   Serial.print(sampleTimestampMs / 1000.0f, 3);
   Serial.print("s] AMB: ");
@@ -685,7 +911,7 @@ void clearFpuAndPowerDomains() {
 }
 
 // ============================================================================
-// 9. SETUP & DRIFT-FREE MAIN LOOP
+// 10. SETUP THEN ONTO MAIN LOOP
 // ============================================================================
 void setup() {
   loopTaskHandle = xTaskGetCurrentTaskHandle();
@@ -694,7 +920,7 @@ void setup() {
   shutdownOnboardFlash();
 
   if (isDebugSwitchClosed(false)) {
-    enterDebugMode(true);
+    enterDumpMode(true);
   } else {
     NRF_UART0->ENABLE = 0;
     // SAFETY BOOT WINDOW: Flashes Red LED for 20 seconds on startup
@@ -706,112 +932,98 @@ void setup() {
     }
   }
 
-  //NRF_POWER->DCDCEN = 1;
-  //NRF_POWER->TASKS_LOWPWR = 1;
-  //sd_power_mode_set(NRF_POWER_MODE_LOWPWR);
-  //setupBLE();
-
-
   Wire.begin();
   setupBLE();
-    // Confirm setupBLE() completed and new firmware is running:
-  //digitalWrite(LED_GREEN, LOW);
-  //delay(800);
-  //digitalWrite(LED_GREEN, HIGH);
+
   sd_power_dcdc_mode_set(NRF_POWER_DCDC_ENABLE);
   sd_power_mode_set(NRF_POWER_MODE_LOWPWR);
 
-  if (!debugEnabled) {
+  registerSnapshot(0, millis());     // ID 0: Post-BLE & Power Init
+  NRF_POWER->RESETREAS = 0xFFFFFFFF; // Clear sticky reset flags for future boots
+
+  if (!dumpEnabled) {
     armZeroPowerSenseWake();
   }
 
   nextWakeMs = millis();
 }
 
+// ============================================================================
+// 11. DRIFT-FREE MAIN LOOP
+// ============================================================================
+
 void loop() {
-  // PROBE A: Green blink at top of loop()
-  //digitalWrite(LED_GREEN, LOW);
-  //delay(100);
-  //digitalWrite(LED_GREEN, HIGH);
   loopCounter++;
-  handleDebugPinState();
+  registerSnapshot(1, millis()); // ID 1: Top of loop (post-sleep wake state)
+  handleDumpPinState();
 
   uint32_t loopStartMs = millis();
   uint32_t activeIntervalMs = isConnected ? CONNECTED_INTERVAL_MS : SAMPLE_INTERVAL_MS;
   nextWakeMs = loopStartMs + activeIntervalMs;
 
   // 1. Sample all sensors
+  priorSensorSamplingDebug(); // DEBUG
   SensorPayload payload;
   sampleAllSensors(payload, loopStartMs);
-
-  if (debugEnabled) {
-    printDebugReadings(payload, loopStartMs);
-  }
+  postSensorSamplingDebug(); // DEBUG
 
   // Write 24-byte struct to GATT Characteristic
   dataChar.write(&payload, sizeof(payload));
 
   // 2. Push live notifications when connected (Authenticated Field User OR Debug Mode)
   if (isConnected) {
-    if (isAuthenticated || debugEnabled) {
+    if (isAuthenticated || dumpEnabled) {
       if (dataChar.notifyEnabled(activeConnHandle)) {
         dataChar.notify(&payload, sizeof(payload));
-        if (debugEnabled) {
+        if (dumpEnabled) {
           Serial.println("BLE Notification pushed to phone.");
         }
       }
     }
   }
 
-  // PROBE B: Red blink right before Step 3 (also check if debugEnabled became true!)
-  //if (!debugEnabled) {
-  //  digitalWrite(LED_RED, LOW);
-  //  delay(100);
-  //  digitalWrite(LED_RED, HIGH);
-  //}
-
-  // 3. Transmit 2.0s beacon in Field Mode, or stay discoverable in Debug Mode
+  // 3. Transmit 2.0s beacon in Field Mode, or stay discoverable in Dump Mode
   if (!isConnected) {
-    if (debugEnabled) {
+    bluetoothNotConnectedPriorDebug(); // DEBUG
+    if (dumpEnabled) {
       if (!Bluefruit.Advertising.isRunning()) {
-        Bluefruit.Advertising.start(0);
+        lastAdvOk = Bluefruit.Advertising.start(0);
       }
     } else if (bleSkipCycles > 0) {
       bleSkipCycles--; // Silent logging cycle
     } else {
-      digitalWrite(LED_GREEN, LOW); // Prove we entered the Field Advertising branch!
       clearFpuAndPowerDomains();
-      bool advOk = Bluefruit.Advertising.start(0);
+
+      registerSnapshot(2, millis()); // ID 2: Immediately BEFORE Field Adv start
+      lastAdvOk = Bluefruit.Advertising.start(0);
+      registerSnapshot(3, millis()); // ID 3: Immediately AFTER Field Adv start
+
       uint32_t advStart = millis();
       while (!isConnected && ((int32_t)(millis() - advStart) < 2000)) {
         delay(20);
       }
+
+      registerSnapshot(4, millis()); // ID 4: End of 2s window BEFORE Adv stop
+
       if (!isConnected) {
         Bluefruit.Advertising.stop();
       } else {
         nextWakeMs = millis() + CONNECTED_INTERVAL_MS;
       }
-      digitalWrite(LED_GREEN, HIGH);
     }
-
-    
+    bluetoothNotConnectedPostDebug(); // DEBUG
   }
-
-
-
 
   // 4. Active BLE Session Management (5s Auth, 30s Default, +5m Extend & 1-Min Warning)
   if (isConnected) {
     uint32_t elapsed = millis() - connectTimestampMs;
 
-    if (!isAuthenticated && !debugEnabled) {
-      // Kick unauthenticated connections after 5s
+    if (!isAuthenticated && !dumpEnabled) {
       if (elapsed > AUTH_TIMEOUT_MS) {
         Bluefruit.disconnect(activeConnHandle);
         bleSkipCycles = BLE_COOLDOWN_MINS;
       }
-    } else if (!debugEnabled) {
-      // Send 1-min warning if session was extended (> 60s) and <= 60s remain
+    } else if (!dumpEnabled) {
       if (!oneMinWarningSent && sessionTimeoutMs > 60000UL && elapsed >= (sessionTimeoutMs - 60000UL)) {
         uint8_t warnByte = CTRL_STATUS_WARN_1MIN;
         if (controlChar.notifyEnabled(activeConnHandle)) {
@@ -820,7 +1032,6 @@ void loop() {
         oneMinWarningSent = true;
       }
 
-      // Disconnect when session timeout expires (30s default, or 5m+ if extended)
       if (elapsed >= sessionTimeoutMs) {
         Bluefruit.disconnect(activeConnHandle);
         bleSkipCycles = BLE_COOLDOWN_MINS;
@@ -828,23 +1039,24 @@ void loop() {
     }
   }
 
-
-  // 5. Fire indicator LED flash ONLY in Debug Mode
-  if (debugEnabled) {
-    digitalWrite(LED_RED, LOW);
+  // 5. Fire indicator LED flash ONLY in Dump Mode
+  if (dumpEnabled) {
+    setLed(RED_LED);
+    printDumpReadings(payload, loopStartMs);
     delay(20);
-    digitalWrite(LED_RED, HIGH);
+    setLed(ALL_OFF);
   }
 
-  // 6. Low-Power Tickless Sleep (10s when connected, 60s when disconnected)
+  // 6. Low-Power Tickless Sleep
   clearFpuAndPowerDomains();
-  ulTaskNotifyTake(pdTRUE, 0); // Clear any stale wake notification before sleeping
+  registerSnapshot(5, millis()); // ID 5: Immediately BEFORE entering tickless sleep
+  ulTaskNotifyTake(pdTRUE, 0);   // Clear any stale wake notification before sleeping
   int32_t sleepDuration = (int32_t)(nextWakeMs - millis());
   if (sleepDuration > 0) {
     ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS((uint32_t)sleepDuration));
   }
-
 }
+
 
 
 
