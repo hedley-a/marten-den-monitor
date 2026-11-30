@@ -11,6 +11,7 @@
 
 ////////////////
 #define DEBUG
+#define SNAPSHOT_TO_FLASH // Comment out for true zero-flash-write field current profiling
 //#define GUI_DEBUG
 //#define MQTT_DEBUG
 //#define INFLUX_DEBUG
@@ -227,6 +228,8 @@ void postSensorSamplingDebug();
 void bluetoothNotConnectedPriorDebug();
 void bluetoothNotConnectedPostDebug();
 void registerSnapshot(int snapshotId, uint32_t timestamp); //used to debug register states
+void saveSnapshotsToFlash();
+void loadSnapshotsFromFlash();
 void setup();
 
 
@@ -269,7 +272,7 @@ void disarmZeroPowerSenseWake() {
   NRF_P0->PIN_CNF[DUMP_PORT_PIN] &= ~GPIO_PIN_CNF_SENSE_Msk;
   NRF_GPIOTE->EVENTS_PORT = 0;
 }
-// Debug - enable serial port and print meausurment data - allows reflashing
+
 void enterDumpMode(bool onBoot) {
   disarmZeroPowerSenseWake();
   dumpEnabled = true;
@@ -277,9 +280,12 @@ void enterDumpMode(bool onBoot) {
   bleSkipCycles = 0;
   ulTaskNotifyTake(pdTRUE, 0);
 
+  if (onBoot) {
+    loadSnapshotsFromFlash(); // Recover snapshots saved before USB reset
+  }
+
   NRF_UART0->ENABLE = UART_ENABLE_ENABLE_Enabled;
   Serial.begin(115200);
-  delay(1500); // Allow USB CDC to enumerate
 
   pinMode(LED_GREEN, OUTPUT);
   for (int i = 0; i < 6; i++) {
@@ -288,13 +294,22 @@ void enterDumpMode(bool onBoot) {
     digitalWrite(LED_GREEN, HIGH);
     delay(150);
   }
-  if (onBoot) {
-    Serial.println("DEBUG MODE ACTIVE (Boot): USB Serial enabled.");
-  } else {
-    Serial.println("DEBUG MODE ACTIVE (PORT SENSE Instant Wake): USB Serial enabled.");
+
+  // Wait up to 10s for Serial Monitor to open so output isn't missed
+  uint32_t waitStart = millis();
+  while (!Serial && (millis() - waitStart < 10000)) {
+    delay(50);
   }
-  printDebugReadings(millis()); // <-- Dumps all field snapshots captured before wake
+  delay(200);
+
+  if (onBoot) {
+    Serial.println("DEBUG MODE ACTIVE (Boot): Send 'd' anytime to print register dump.");
+  } else {
+    Serial.println("DEBUG MODE ACTIVE (PORT SENSE Wake): Send 'd' anytime to print register dump.");
+  }
+  printDebugReadings(millis());
 }
+
 
 void exitDumpMode() {
   dumpEnabled = false;
@@ -489,61 +504,70 @@ void control_write_cb(uint16_t conn_hdl, BLECharacteristic* chr, uint8_t* data, 
   }
 }
 
-// BLE Setup - Mames Characteristics etc..
 void setupBLE() {
-  //Clear old bonds--------------
-  //Bluefruit.Periph.clearBonds();
-  //------------------------------
+  if (dumpEnabled) { Serial.println("BLE 1: config..."); Serial.flush(); }
+
   Bluefruit.autoConnLed(false); // Keep blue LED off to save battery
   Bluefruit.configPrphBandwidth(BANDWIDTH_MAX);
+  Bluefruit.configAttrTableSize(1024); // Ensure plenty of GATT table RAM for 3 chars + CCCDs
+
+  if (dumpEnabled) { Serial.println("BLE 2: begin..."); Serial.flush(); }
   Bluefruit.begin();
-  Bluefruit.setTxPower(0); // 0 dBm balances range and battery life
-  Bluefruit.setName("Logger-001"); // Friendly name (can be made configurable via flash)
+  Bluefruit.setTxPower(0);
+  Bluefruit.setName("Logger-001");
 
   Bluefruit.Periph.setConnectCallback(connect_callback);
   Bluefruit.Periph.setDisconnectCallback(disconnect_callback);
   Bluefruit.Security.setSecuredCallback(secured_callback);
 
+  if (dumpEnabled) { Serial.println("BLE 3: service..."); Serial.flush(); }
   loggerService.begin();
 
-  // 1. Sensor Data Characteristic (24 bytes, Read + Notify, Read-Authorized)
+  if (dumpEnabled) { Serial.println("BLE 4: dataChar..."); Serial.flush(); }
   dataChar.setProperties(CHR_PROPS_READ | CHR_PROPS_NOTIFY);
-  dataChar.setPermission(SECMODE_OPEN, SECMODE_OPEN);
-  dataChar.setMaxLen(sizeof(SensorPayload));   // <--- Allocate full 24-byte GATT buffer!
+  dataChar.setPermission(SECMODE_OPEN, SECMODE_NO_ACCESS);
   dataChar.setFixedLen(sizeof(SensorPayload));
   dataChar.setReadAuthorizeCallback(data_read_authorize_cb);
   dataChar.begin();
 
-  // 2. Passcode Auth Characteristic (6 bytes, Write-Only)
+  if (dumpEnabled) { Serial.println("BLE 5: authChar & controlChar..."); Serial.flush(); }
   authChar.setProperties(CHR_PROPS_WRITE);
-  authChar.setPermission(SECMODE_NO_ACCESS, SECMODE_OPEN);
+  authChar.setPermission(SECMODE_OPEN, SECMODE_OPEN);
   authChar.setFixedLen(PASSCODE_LEN);
   authChar.setWriteCallback(auth_write_cb);
   authChar.begin();
 
-  // 3. Session Control Characteristic (1 byte, Write + Notify for 1-min warning)
   controlChar.setProperties(CHR_PROPS_WRITE | CHR_PROPS_NOTIFY);
   controlChar.setPermission(SECMODE_OPEN, SECMODE_OPEN);
   controlChar.setFixedLen(1);
   controlChar.setWriteCallback(control_write_cb);
   controlChar.begin();
 
-  // Configure Advertising Packet (Default 20ms interval, manual 2s stop in loop)
+  if (dumpEnabled) { Serial.println("BLE 6a: clearData"); Serial.flush(); delay(50); }
+  Bluefruit.Advertising.clearData();
+  Bluefruit.ScanResponse.clearData();
+
+  if (dumpEnabled) { Serial.println("BLE 6b: addFlags"); Serial.flush(); delay(50); }
   Bluefruit.Advertising.addFlags(BLE_GAP_ADV_FLAGS_LE_ONLY_GENERAL_DISC_MODE);
-  Bluefruit.Advertising.addTxPower();
+
+  if (dumpEnabled) { Serial.println("BLE 6c: addService"); Serial.flush(); delay(50); }
   Bluefruit.Advertising.addService(loggerService);
+
+  if (dumpEnabled) { Serial.println("BLE 6d: ScanResponse"); Serial.flush(); delay(50); }
   Bluefruit.ScanResponse.addName();
   Bluefruit.Advertising.restartOnDisconnect(false);
   bleInitialized = true;
 
+  if (dumpEnabled) { Serial.println("BLE 7: complete!"); Serial.flush(); delay(50); }
 
 }
+
+
 
 // ============================================================================
 // 7. BURST NTC THERMISTOR FILTERING, R-DERIVATIVE & VBAT SENSING
 // ============================================================================
-// This section is PROBABLY OK  - altough format is a bit long and unreadable.
-// It implements a burst sampling of the dual NTC thermistors, calculates the first derivative of the DBP temperature, 
+// Implements a burst sampling of the dual NTC thermistors, calculates the first derivative of the DBP temperature, 
 //and reads the battery voltage. 
 // The code uses a lookup table for temperature conversion and handles the analog readings with appropriate delays and 
 //averaging to ensure accurate measurements.
@@ -787,15 +811,17 @@ void registerSnapshot(int snapshotId, uint32_t timestamp) {
   s.snapshotId     = (uint8_t)snapshotId;
   s.loopCount      = loopCounter;
 
-  // Power, Reset & UART
-  s.powerResetReas = NRF_POWER->RESETREAS;
-  s.powerDcdc      = NRF_POWER->DCDCEN;
+  // Safe peripheral & SoftDevice API reads (NEVER read NRF_RADIO/NRF_POWER/NRF_CLOCK directly!)
+  uint32_t rstReas = 0;
+  sd_power_reset_reason_get(&rstReas);
+  s.powerResetReas = rstReas;
+  s.powerDcdc      = 0;
   s.uart0Enable    = NRF_UART0->ENABLE;
-  s.clockHfclkStat = NRF_CLOCK->HFCLKSTAT;
-  s.clockLfclkStat = NRF_CLOCK->LFCLKSTAT;
+  s.clockHfclkStat = 0;
+  s.clockLfclkStat = 0;
 
-  // Radio & SoftDevice
-  s.radioState     = NRF_RADIO->STATE;
+  // Radio & SoftDevice (via SoftDevice API only)
+  s.radioState     = 0;
   uint8_t sdEn     = 0;
   sd_softdevice_is_enabled(&sdEn);
   s.sdEnabled      = sdEn;
@@ -804,7 +830,7 @@ void registerSnapshot(int snapshotId, uint32_t timestamp) {
   s.advStartResult = lastAdvOk;
   s.skipCycles     = bleSkipCycles;
 
-  // GPIO, NVIC & FPU
+  // GPIO, NVIC & FPU (application-owned)
   s.p0PinCnfDump   = NRF_P0->PIN_CNF[DUMP_PORT_PIN];
   s.gpioteIntenset = NRF_GPIOTE->INTENSET;
   s.nvicIspr0      = NVIC->ISPR[0];
@@ -819,6 +845,35 @@ void registerSnapshot(int snapshotId, uint32_t timestamp) {
   (void)timestamp;
 #endif
 }
+
+void saveSnapshotsToFlash() {
+#if defined(DEBUG) && defined(SNAPSHOT_TO_FLASH)
+  InternalFS.begin();
+  InternalFS.remove("/regdump.bin");
+  Adafruit_LittleFS_Namespace::File f = InternalFS.open("/regdump.bin", Adafruit_LittleFS_Namespace::FILE_O_WRITE);
+  if (f) {
+    f.write(&regBufCount, sizeof(regBufCount));
+    f.write(&regBufHead, sizeof(regBufHead));
+    f.write((uint8_t*)regBuffer, sizeof(regBuffer));
+    f.close();
+  }
+#endif
+}
+
+void loadSnapshotsFromFlash() {
+#if defined(DEBUG) && defined(SNAPSHOT_TO_FLASH)
+  InternalFS.begin();
+  Adafruit_LittleFS_Namespace::File f = InternalFS.open("/regdump.bin", Adafruit_LittleFS_Namespace::FILE_O_READ);
+  if (f) {
+    f.read(&regBufCount, sizeof(regBufCount));
+    f.read(&regBufHead, sizeof(regBufHead));
+    f.read((uint8_t*)regBuffer, sizeof(regBuffer));
+    f.close();
+  }
+#endif
+}
+
+
 
 void printDebugReadings(uint32_t debugTimestampMs) {
   (void)debugTimestampMs;
@@ -935,11 +990,12 @@ void setup() {
   Wire.begin();
   setupBLE();
 
-  sd_power_dcdc_mode_set(NRF_POWER_DCDC_ENABLE);
-  sd_power_mode_set(NRF_POWER_MODE_LOWPWR);
+ // sd_power_mode_set(NRF_POWER_MODE_LOWPWR);
 
-  registerSnapshot(0, millis());     // ID 0: Post-BLE & Power Init
-  NRF_POWER->RESETREAS = 0xFFFFFFFF; // Clear sticky reset flags for future boots
+  registerSnapshot(0, millis());         // ID 0: Post-BLE Init
+  sd_power_reset_reason_clr(0xFFFFFFFF); // SoftDevice-safe way to clear RESETREAS
+
+  if (dumpEnabled) { Serial.println("SETUP DONE -> entering loop()"); Serial.flush(); delay(30); }
 
   if (!dumpEnabled) {
     armZeroPowerSenseWake();
@@ -957,9 +1013,18 @@ void loop() {
   registerSnapshot(1, millis()); // ID 1: Top of loop (post-sleep wake state)
   handleDumpPinState();
 
+  if (dumpEnabled && Serial.available()) {
+    char c = Serial.read();
+    if (c == 'd' || c == 'D') {
+      printDebugReadings(millis());
+    }
+  }
+
   uint32_t loopStartMs = millis();
   uint32_t activeIntervalMs = isConnected ? CONNECTED_INTERVAL_MS : SAMPLE_INTERVAL_MS;
   nextWakeMs = loopStartMs + activeIntervalMs;
+
+  if (dumpEnabled) { Serial.println("LOOP 1: sampling sensors..."); Serial.flush(); delay(30); }
 
   // 1. Sample all sensors
   priorSensorSamplingDebug(); // DEBUG
@@ -967,8 +1032,12 @@ void loop() {
   sampleAllSensors(payload, loopStartMs);
   postSensorSamplingDebug(); // DEBUG
 
+  if (dumpEnabled) { Serial.println("LOOP 2: dataChar.write..."); Serial.flush(); delay(30); }
+
   // Write 24-byte struct to GATT Characteristic
   dataChar.write(&payload, sizeof(payload));
+
+   if (dumpEnabled) { Serial.println("LOOP 3: Advertising.start..."); Serial.flush(); delay(30); }
 
   // 2. Push live notifications when connected (Authenticated Field User OR Debug Mode)
   if (isConnected) {
@@ -1011,6 +1080,7 @@ void loop() {
         nextWakeMs = millis() + CONNECTED_INTERVAL_MS;
       }
     }
+    saveSnapshotsToFlash(); // Persist snapshots to InternalFS before USB cable plug-in
     bluetoothNotConnectedPostDebug(); // DEBUG
   }
 
