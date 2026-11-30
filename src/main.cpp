@@ -10,11 +10,9 @@
 // only transmits for once  - require ADV_BURST_MS 1500mS for reliable smartphone sync
 
 ////////////////
-#define DEBUG
-#define SNAPSHOT_TO_FLASH // Comment out for true zero-flash-write field current profiling
-//#define GUI_DEBUG
-//#define MQTT_DEBUG
-//#define INFLUX_DEBUG
+//#define DEBUG
+//#define SNAPSHOT_TO_FLASH // Comment out for true zero-flash-write field current profiling
+
 ////////////////
 
 
@@ -23,13 +21,27 @@
 // ============================================================================
 
 #ifdef DEBUG
-  #define SAMPLE_INTERVAL_MS 10000UL // 10-second sample interval on 32.768 kHz LFXO (debug)
+  #define LOOP_INTERVAL_MS        10000UL // 10-second loop cadence (debug)
+  #define SLOW_SENSOR_INTERVAL_MS 30000UL // 30-second VBAT + SHT41 cadence (debug)
 #else
-  #define SAMPLE_INTERVAL_MS 60000UL // 60-second sample interval on 32.768 kHz LFXO (field)
+  #define LOOP_INTERVAL_MS        60000UL // 60-second loop cadence (field)
+  #define SLOW_SENSOR_INTERVAL_MS 600000UL // 10-minute VBAT + SHT41 cadence (field)
+#endif
+
+const char PASSCODE[] = "123456";
+const uint8_t PASSCODE_LEN = 6;
+#define MAX_ALLOWED_CLIENTS 2 
+#define BLE_COOLDOWN 1   // times 60 second loop
+const uint16_t ADV_WINDOW_SEC    = 20; 
+
+#ifdef DEBUG
+  const uint32_t AUTH_TIMEOUT_MS = 20000UL; // 20s for manual testing (nRF Connect)
+#else
+  const uint32_t AUTH_TIMEOUT_MS = 20000UL;  // 5s for production phone app
 #endif
 
 #define CONNECTED_INTERVAL_MS 5000UL // 5-second live update cadence when connected
-#define ADV_BURST_MS          1500UL  // 1.5s beacon guarantees reliable phone discovery
+#define ADV_BURST_MS          750UL  // 750ms beacon guarantees reliable phone discovery
 
 // switch  - reeed or toggle to enable manual BLE connect and dump of data
 // Jumper Pin: D3 on XIAO nRF52840 is physical pin P0.29
@@ -60,7 +72,6 @@ enum LedColor {
 };
 
 void setLed(LedColor colour);
-
 
 // ============================================================================
 // 2. THERMISTOR LOOKUP TABLE (-18°C to +60°C, 18k Bias)
@@ -94,12 +105,7 @@ const int TABLE_SIZE = sizeof(R_TABLE) / sizeof(*R_TABLE);
 // ============================================================================
 // 3. OBJECTS, BLE & DERIVATIVE BUFFERS
 // ============================================================================
-const char PASSCODE[] = "123456";
-const uint8_t PASSCODE_LEN = 6;
-#define MAX_ALLOWED_CLIENTS 2 
-#define BLE_COOLDOWN_MINS 5 
-const uint16_t ADV_WINDOW_SEC    = 20;    
-const uint32_t AUTH_TIMEOUT_MS   = 20000;  // 20000 for manual testing - nRF Connect ( 5000 for final app)
+
 
 BLEService loggerService = BLEService(0x1234);
 BLECharacteristic dataChar    = BLECharacteristic(0x5678); // 24-byte sensor payload
@@ -144,6 +150,19 @@ struct SensorPayload {
   float sht41Temp;      // SHT41 Temp (°C, 0.1 res)
   float sht41Humid;     // SHT41 Humidity (%RH, 0.1 res)
 };
+
+SensorPayload payload = {0}; // Global payload persists across 30s BLE-only wakes
+
+uint32_t lastSlowSampleMs = 0;
+bool firstSlowSampleDone = false;
+
+struct DailyStats {
+  float minTemp, maxTemp;
+  float minHumid, maxHumid;
+  float minVbat, maxVbat;
+};
+
+DailyStats dailyStats = {999.0f, -999.0f, 999.0f, -999.0f, 999.0f, -999.0f};
 
 void setLed(LedColor colour) {
   uint8_t r = HIGH, g = HIGH, b = HIGH; // Active-low: HIGH = OFF
@@ -222,7 +241,8 @@ void clearFpuAndPowerDomains();
 void handleDumpPinState();
 void printDebugReadings(uint32_t debugTimestampMs);
 void printDumpReadings(const SensorPayload &payload, uint32_t sampleTimestampMs);
-void sampleAllSensors(SensorPayload &payload, uint32_t sampleTimestampMs);
+void sampleFastSensors(SensorPayload &p, uint32_t sampleTimestampMs);
+void sampleSlowSensors(SensorPayload &p);
 void priorSensorSamplingDebug();
 void postSensorSamplingDebug();
 void bluetoothNotConnectedPriorDebug();
@@ -231,7 +251,6 @@ void registerSnapshot(int snapshotId, uint32_t timestamp); //used to debug regis
 void saveSnapshotsToFlash();
 void loadSnapshotsFromFlash();
 void setup();
-
 
 // ============================================================================
 // 4. ZERO-POWER GPIO SENSE (PORT EVENT) INTERRUPT HANDLER
@@ -346,7 +365,7 @@ void handleDumpPinState() {
 
   if (jumperGrounded && !dumpEnabled) {
     enterDumpMode(false);
-    nextWakeMs = millis() + SAMPLE_INTERVAL_MS;
+    nextWakeMs = millis() + LOOP_INTERVAL_MS;
   } else if (!jumperGrounded && dumpEnabled) {
     exitDumpMode();
   } else if (!jumperGrounded && debugWoke) {
@@ -407,6 +426,25 @@ void configureHardwarePins() {
 // 6. BLUETOOTH SETUP AUTHENTICATION, TIMING AND SESSION CONTROL
 // ============================================================================
 
+char deviceName[20] = "Logger-0000";
+
+void loadDeviceName() {
+  // Default unique name from burnt-in 64-bit Nordic FICR Device ID
+  uint16_t shortId = (uint16_t)(NRF_FICR->DEVICEID[0] & 0xFFFF);
+  snprintf(deviceName, sizeof(deviceName), "Logger-%04X", shortId);
+
+  // Override with admin-configured friendly name if saved in InternalFS
+  InternalFS.begin();
+  Adafruit_LittleFS_Namespace::File f = InternalFS.open("/name.txt", Adafruit_LittleFS_Namespace::FILE_O_READ);
+  if (f) {
+    size_t len = f.readBytes(deviceName, sizeof(deviceName) - 1);
+    if (len > 0) {
+      deviceName[len] = '\0';
+    }
+    f.close();
+  }
+}
+
 uint8_t getBondedClientCount() {
   uint8_t count = 0;
   Adafruit_LittleFS_Namespace::File dir = InternalFS.open("/adafruit/bond_prph");
@@ -440,6 +478,7 @@ void connect_callback(uint16_t conn_handle) {
   isConnected = true;
   isAuthenticated = false;
   snapshotDelivered = false;
+  oneMinWarningSent = false;
   activeConnHandle = conn_handle;
   connectTimestampMs = millis();
   sessionTimeoutMs = 30000UL; // 30 second initial window timeout
@@ -514,7 +553,8 @@ void setupBLE() {
   if (dumpEnabled) { Serial.println("BLE 2: begin..."); Serial.flush(); }
   Bluefruit.begin();
   Bluefruit.setTxPower(0);
-  Bluefruit.setName("Logger-001");
+  loadDeviceName();
+  Bluefruit.setName(deviceName); // default logger-XXXX OR friendlyName
 
   Bluefruit.Periph.setConnectCallback(connect_callback);
   Bluefruit.Periph.setDisconnectCallback(disconnect_callback);
@@ -543,23 +583,17 @@ void setupBLE() {
   controlChar.setWriteCallback(control_write_cb);
   controlChar.begin();
 
-  if (dumpEnabled) { Serial.println("BLE 6a: clearData"); Serial.flush(); delay(50); }
   Bluefruit.Advertising.clearData();
   Bluefruit.ScanResponse.clearData();
 
-  if (dumpEnabled) { Serial.println("BLE 6b: addFlags"); Serial.flush(); delay(50); }
   Bluefruit.Advertising.addFlags(BLE_GAP_ADV_FLAGS_LE_ONLY_GENERAL_DISC_MODE);
-
-  if (dumpEnabled) { Serial.println("BLE 6c: addService"); Serial.flush(); delay(50); }
   Bluefruit.Advertising.addService(loggerService);
-
-  if (dumpEnabled) { Serial.println("BLE 6d: ScanResponse"); Serial.flush(); delay(50); }
   Bluefruit.ScanResponse.addName();
+
   Bluefruit.Advertising.restartOnDisconnect(false);
+  Bluefruit.Advertising.setInterval(32, 32); // Lock fast 20 ms interval (0.625 ms units)
+  Bluefruit.Advertising.setFastTimeout(3);  // set > than 1.5 second burst window
   bleInitialized = true;
-
-  if (dumpEnabled) { Serial.println("BLE 7: complete!"); Serial.flush(); delay(50); }
-
 }
 
 
@@ -751,16 +785,33 @@ void readSHT41TempHumid(float &tempC, float &humidRH) {
   NRF_TWIM0->ENABLE = 0; // Shut down TWIM0 peripheral (0 uA in sleep)
 }
 
-
-void sampleAllSensors(SensorPayload &payload, uint32_t sampleTimestampMs) {
-
-  measureNtcBurst(payload.ambTemp, payload.dbpTemp);
-  updateDbpDerivative(payload.dbpTemp, sampleTimestampMs);
-  payload.rDev = rDevValid ? latestR_dev : NAN;
-  payload.batteryVoltage = readBatteryVoltage();
-  readSHT41TempHumid(payload.sht41Temp, payload.sht41Humid);
-
+void updateDailyStats(float tempC, float humidRH, float vbat) {
+  if (!isnan(tempC)) {
+    if (tempC < dailyStats.minTemp) dailyStats.minTemp = tempC;
+    if (tempC > dailyStats.maxTemp) dailyStats.maxTemp = tempC;
+  }
+  if (!isnan(humidRH)) {
+    if (humidRH < dailyStats.minHumid) dailyStats.minHumid = humidRH;
+    if (humidRH > dailyStats.maxHumid) dailyStats.maxHumid = humidRH;
+  }
+  if (vbat > 0.5f) {
+    if (vbat < dailyStats.minVbat) dailyStats.minVbat = vbat;
+    if (vbat > dailyStats.maxVbat) dailyStats.maxVbat = vbat;
+  }
 }
+
+void sampleFastSensors(SensorPayload &p, uint32_t sampleTimestampMs) {
+  measureNtcBurst(p.ambTemp, p.dbpTemp);
+  updateDbpDerivative(p.dbpTemp, sampleTimestampMs);
+  p.rDev = rDevValid ? latestR_dev : NAN;
+}
+
+void sampleSlowSensors(SensorPayload &p) {
+  p.batteryVoltage = readBatteryVoltage();
+  readSHT41TempHumid(p.sht41Temp, p.sht41Humid);
+  updateDailyStats(p.sht41Temp, p.sht41Humid, p.batteryVoltage);
+}
+
 
 // ============================================================================
 // 9. DEBUG AND PRINTING
@@ -872,8 +923,6 @@ void loadSnapshotsFromFlash() {
   }
 #endif
 }
-
-
 
 void printDebugReadings(uint32_t debugTimestampMs) {
   (void)debugTimestampMs;
@@ -1007,12 +1056,12 @@ void setup() {
 // ============================================================================
 // 11. DRIFT-FREE MAIN LOOP
 // ============================================================================
-
 void loop() {
   loopCounter++;
   registerSnapshot(1, millis()); // ID 1: Top of loop (post-sleep wake state)
   handleDumpPinState();
 
+  // Allow on-demand register dump in Dump Mode by sending 'd' over Serial
   if (dumpEnabled && Serial.available()) {
     char c = Serial.read();
     if (c == 'd' || c == 'D') {
@@ -1021,25 +1070,25 @@ void loop() {
   }
 
   uint32_t loopStartMs = millis();
-  uint32_t activeIntervalMs = isConnected ? CONNECTED_INTERVAL_MS : SAMPLE_INTERVAL_MS;
+  uint32_t activeIntervalMs = isConnected ? CONNECTED_INTERVAL_MS : LOOP_INTERVAL_MS;
   nextWakeMs = loopStartMs + activeIntervalMs;
 
-  if (dumpEnabled) { Serial.println("LOOP 1: sampling sensors..."); Serial.flush(); delay(30); }
-
-  // 1. Sample all sensors
+  // 1. Sample NTC probes every 60s; sample VBAT & internal SHT41 every 10 mins
   priorSensorSamplingDebug(); // DEBUG
-  SensorPayload payload;
-  sampleAllSensors(payload, loopStartMs);
-  postSensorSamplingDebug(); // DEBUG
+  sampleFastSensors(payload, loopStartMs);
 
-  if (dumpEnabled) { Serial.println("LOOP 2: dataChar.write..."); Serial.flush(); delay(30); }
+  if (!firstSlowSampleDone || dumpEnabled || ((uint32_t)(loopStartMs - lastSlowSampleMs) >= SLOW_SENSOR_INTERVAL_MS)) {
+    sampleSlowSensors(payload);
+    lastSlowSampleMs = loopStartMs;
+    firstSlowSampleDone = true;
+  }
+  postSensorSamplingDebug(); // DEBUG
 
   // Write 24-byte struct to GATT Characteristic
   dataChar.write(&payload, sizeof(payload));
 
-   if (dumpEnabled) { Serial.println("LOOP 3: Advertising.start..."); Serial.flush(); delay(30); }
 
-  // 2. Push live notifications when connected (Authenticated Field User OR Debug Mode)
+  // 2. Push live notifications when connected (Authenticated Field User OR Dump Mode)
   if (isConnected) {
     if (isAuthenticated || dumpEnabled) {
       if (dataChar.notifyEnabled(activeConnHandle)) {
@@ -1051,7 +1100,7 @@ void loop() {
     }
   }
 
-  // 3. Transmit 2.0s beacon in Field Mode, or stay discoverable in Dump Mode
+  // 3. Transmit 1.0s beacon every 30s in Field Mode, or stay discoverable in Dump Mode
   if (!isConnected) {
     bluetoothNotConnectedPriorDebug(); // DEBUG
     if (dumpEnabled) {
@@ -1068,30 +1117,30 @@ void loop() {
       registerSnapshot(3, millis()); // ID 3: Immediately AFTER Field Adv start
 
       uint32_t advStart = millis();
-      while (!isConnected && ((int32_t)(millis() - advStart) < 2000)) {
+      while (!isConnected && ((int32_t)(millis() - advStart) < (int32_t)ADV_BURST_MS)) {
         delay(20);
       }
 
-      registerSnapshot(4, millis()); // ID 4: End of 2s window BEFORE Adv stop
+      registerSnapshot(4, millis()); // ID 4: End of 1.0s window BEFORE Adv stop
 
       if (!isConnected) {
         Bluefruit.Advertising.stop();
       } else {
         nextWakeMs = millis() + CONNECTED_INTERVAL_MS;
       }
+      saveSnapshotsToFlash();
     }
-    saveSnapshotsToFlash(); // Persist snapshots to InternalFS before USB cable plug-in
     bluetoothNotConnectedPostDebug(); // DEBUG
   }
 
-  // 4. Active BLE Session Management (5s Auth, 30s Default, +5m Extend & 1-Min Warning)
+  // 4. Active BLE Session Management (Auth Timeout, Session Timeout & 1-Min Warning)
   if (isConnected) {
     uint32_t elapsed = millis() - connectTimestampMs;
 
     if (!isAuthenticated && !dumpEnabled) {
       if (elapsed > AUTH_TIMEOUT_MS) {
         Bluefruit.disconnect(activeConnHandle);
-        bleSkipCycles = BLE_COOLDOWN_MINS;
+        bleSkipCycles = BLE_COOLDOWN;
       }
     } else if (!dumpEnabled) {
       if (!oneMinWarningSent && sessionTimeoutMs > 60000UL && elapsed >= (sessionTimeoutMs - 60000UL)) {
@@ -1104,12 +1153,12 @@ void loop() {
 
       if (elapsed >= sessionTimeoutMs) {
         Bluefruit.disconnect(activeConnHandle);
-        bleSkipCycles = BLE_COOLDOWN_MINS;
+        bleSkipCycles = BLE_COOLDOWN;
       }
     }
   }
 
-  // 5. Fire indicator LED flash ONLY in Dump Mode
+  // 5. Fire indicator LED flash & serial readout ONLY in Dump Mode
   if (dumpEnabled) {
     setLed(RED_LED);
     printDumpReadings(payload, loopStartMs);
@@ -1126,9 +1175,4 @@ void loop() {
     ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS((uint32_t)sleepDuration));
   }
 }
-
-
-
-
-// End of code v.1.0 revision 15:46hrs Sunday 29th Nov 2026
 
